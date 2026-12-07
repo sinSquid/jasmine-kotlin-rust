@@ -26,17 +26,23 @@ internal class PrivatePreferences(context: Context) {
         }.getOrNull()
     }
 
-    suspend fun save(name: String, value: String?) = withContext(Dispatchers.IO) {
-        if (value == null) {
-            check(preferences.edit().remove(name).commit())
-        } else {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key())
-            cipher.updateAAD(name.toByteArray())
-            val stored = listOf(cipher.iv, cipher.doFinal(value.toByteArray()))
-                .joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
-            check(preferences.edit().putString(name, stored).commit())
+    suspend fun save(name: String, value: String?) = saveAll(name to value)
+
+    suspend fun saveAll(vararg entries: Pair<String, String?>) = withContext(Dispatchers.IO) {
+        val edit = preferences.edit()
+        for ((name, value) in entries) {
+            if (value == null) {
+                edit.remove(name)
+            } else {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key())
+                cipher.updateAAD(name.toByteArray())
+                val stored = listOf(cipher.iv, cipher.doFinal(value.toByteArray()))
+                    .joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
+                edit.putString(name, stored)
+            }
         }
+        check(edit.commit())
     }
 
     private companion object {

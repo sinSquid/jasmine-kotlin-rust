@@ -39,8 +39,12 @@ internal class ReaderGateway(
     private val proxy: String? = null,
     private val session: AccountSession? = null,
 ) {
-    suspend fun probe(): JSONObject = withContext(background) {
-        invoke(JSONObject().put("method", "probe"))
+    suspend fun probeRoute(route: NetworkRoute): JSONObject = withContext(Dispatchers.IO) {
+        invoke(JSONObject().put("method", "probe_route").put("kind", route.key), includeAccount = false)
+    }
+
+    suspend fun refreshRoutes(): RouteRefresh = withContext(Dispatchers.IO) {
+        RouteRefresh.decode(invoke(JSONObject().put("method", "refresh_routes"), includeAccount = false))
     }
 
     suspend fun weekly(): JSONObject = withContext(background) {
@@ -119,7 +123,7 @@ internal class ReaderGateway(
 
     suspend fun avatar(name: String): Bitmap? = artwork(JSONObject().put("method", "avatar").put("name", name), 160, 160)
 
-    private suspend fun artwork(request: JSONObject, maxWidth: Int, maxHeight: Int): Bitmap? = withContext(background) {
+    private suspend fun artwork(request: JSONObject, maxWidth: Int, maxHeight: Int): Bitmap? = withContext(artworkIo) {
         cache.read(session?.uid) { directory ->
             val data = invoke(request.put("cache", directory.absolutePath))
             val path = data.getString("path")
@@ -171,6 +175,8 @@ internal class ReaderGateway(
 
         @OptIn(ExperimentalCoroutinesApi::class)
         private val background = Dispatchers.IO.limitedParallelism(2)
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val artworkIo = Dispatchers.IO.limitedParallelism(2)
     }
 
     private fun invoke(request: JSONObject, includeAccount: Boolean = true): JSONObject {

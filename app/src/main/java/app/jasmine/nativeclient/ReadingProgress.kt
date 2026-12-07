@@ -69,12 +69,26 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             null, null, "updated_at DESC", null).use { cursor -> buildList {
                 while (cursor.moveToNext()) add(SeenAlbum(cursor.getLong(0), cursor.getString(1)))
             } }
-        val searches = readableDatabase.query("searches", arrayOf("query", "field", "ordering"), "account_id=?", args,
-            null, null, "updated_at DESC", null).use { cursor -> buildList {
-                while (cursor.moveToNext()) add(SearchEntry(cursor.getString(0), cursor.getInt(1), cursor.getString(2)))
-            } }
-        HistorySnapshot(albums, searches, positions(account))
+        HistorySnapshot(albums, readSearches(account), positions(account))
     }
+
+    suspend fun recentSearches(account: Long?): List<SearchEntry> = withContext(Dispatchers.IO) {
+        readSearches(account, "20").distinctBy(SearchEntry::query)
+    }
+
+    suspend fun clearSearches(account: Long?) = withContext(Dispatchers.IO) {
+        writableDatabase.delete("searches", "account_id=?", arrayOf((account ?: 0L).toString()))
+    }
+
+    private fun readSearches(account: Long?, limit: String? = null): List<SearchEntry> =
+        readableDatabase.query(
+            "searches", arrayOf("query", "field", "ordering"), "account_id=?",
+            arrayOf((account ?: 0L).toString()), null, null, "updated_at DESC", limit,
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(SearchEntry(cursor.getString(0), cursor.getInt(1), cursor.getString(2)))
+            }
+        }
 
     suspend fun deleteAlbum(account: Long?, id: Long) = withContext(Dispatchers.IO) {
         writableDatabase.delete("viewed_albums", "account_id=? AND album_id=?", arrayOf((account ?: 0L).toString(), id.toString()))

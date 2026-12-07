@@ -223,7 +223,9 @@ class BookDownloadWorker(context: Context, parameters: WorkerParameters) : Corou
                     val preferences = PrivatePreferences(applicationContext)
                     val settings = NetworkSettings.decode(preferences.load(NetworkSettings.key))
                     val session = AccountSession.decode(preferences.load(AccountSession.key)).takeIf { account != 0L }
-                    if ((session?.uid ?: 0L) != account || settings.api != inputData.getString("api")) {
+                    if ((session?.uid ?: 0L) != account ||
+                        settings.origin(NetworkRoute.Api) != NetworkSettings.apiOrigin(inputData.getString("api"))
+                    ) {
                         chapters.forEach { store.state(it, "account") }
                         return@withContext Result.success()
                     }

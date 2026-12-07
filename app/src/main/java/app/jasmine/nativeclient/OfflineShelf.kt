@@ -3,14 +3,23 @@ package app.jasmine.nativeclient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -21,6 +30,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -90,42 +101,64 @@ internal fun OfflineShelf(
                 }
             }, confirmButton = { TextButton(onClick = { exporting = null }) { Text("取消") } })
     }
-    Text("离线书架", Modifier.padding(16.dp), style = MaterialTheme.typography.headlineMedium)
-    Row {
-        TextButton(enabled = !transferBusy, onClick = { importZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "application/vnd.comicbook+zip")) }) { Text("导入 ZIP/CBZ") }
-        TextButton(enabled = !transferBusy, onClick = { importFolder.launch(null) }) { Text("导入图片目录") }
-        if (account > 0) TextButton(enabled = !transferBusy, onClick = {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        AssistChip(enabled = !transferBusy, onClick = { importZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "application/vnd.comicbook+zip")) }, label = { Text("导入 ZIP/CBZ") })
+        AssistChip(enabled = !transferBusy, onClick = { importFolder.launch(null) }, label = { Text("导入图片目录") })
+        if (account > 0) AssistChip(enabled = !transferBusy, onClick = {
             target = null to ExportFormat.Xlsx
             exportFile.launch("收藏.xlsx")
-        }) { Text("导出收藏") }
+        }, label = { Text("导出收藏") })
     }
-    if (status.isNotEmpty()) Text(status, Modifier.padding(horizontal = 16.dp))
+    if (status.isNotEmpty()) Text(status, Modifier.padding(horizontal = 20.dp), color = colors.primary)
     if (entries.isEmpty()) {
-        Text("暂无下载任务", Modifier.padding(horizontal = 16.dp))
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 36.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            JasmineIcon(JasmineGlyph.Library, color = colors.primary)
+            Text("暂无离线书籍", style = MaterialTheme.typography.titleMedium)
+            Text("可以从作品详情下载，或导入本地文件。", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
         return
     }
-    LazyColumn {
+    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items(entries, key = { it.key.workName }) { entry ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(entry.albumTitle, style = MaterialTheme.typography.titleMedium)
-                    Text(entry.chapterTitle)
-                    val status = when (entry.state) {
+            Surface(shape = RoundedCornerShape(16.dp), color = colors.surface) {
+              Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(shape = RoundedCornerShape(12.dp), color = colors.primaryContainer) {
+                        Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                            JasmineIcon(JasmineGlyph.Book, color = colors.primary)
+                        }
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(entry.albumTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        if (entry.chapterTitle != entry.albumTitle) Text(entry.chapterTitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
+                }
+                val stateLabel = when (entry.state) {
                         "ready" -> "已下载"
                         "failed" -> "下载失败"
                         "account" -> "请切回任务所属账号或线路"
                         "running" -> "下载中"
                         else -> "等待下载"
+                }
+                val pages = if (entry.total > 0) " ${entry.done}/${entry.total} 页" else ""
+                if (entry.state == "running" && entry.total > 0) {
+                    LinearProgressIndicator(progress = { (entry.done.toFloat() / entry.total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stateLabel + pages, color = if (entry.state == "ready") colors.primary else colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    if (entry.state == "ready") {
+                        TextButton(enabled = !busy, onClick = { open(entry) }) { Text("离线阅读") }
+                        TextButton(enabled = !transferBusy, onClick = { exporting = entry }) { Text("导出") }
+                    } else if (entry.state in setOf("failed", "account", "queued")) {
+                        TextButton(enabled = !busy, onClick = { retry(entry.key) }) { Text("重试下载") }
                     }
-                    val pages = if (entry.total > 0) " ${entry.done}/${entry.total} 页" else ""
-                    Text(status + pages, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (entry.state == "ready") {
-                    TextButton(enabled = !busy, onClick = { open(entry) }) { Text("离线阅读") }
-                    TextButton(enabled = !transferBusy, onClick = { exporting = entry }) { Text("导出") }
-                } else if (entry.state in setOf("failed", "account", "queued")) {
-                    TextButton(enabled = !busy, onClick = { retry(entry.key) }) { Text("重试下载") }
-                }
+              }
             }
         }
     }

@@ -2,7 +2,7 @@ use aes::Aes256;
 use aes::cipher::{BlockDecrypt, KeyInit};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::redirect::Policy;
 use reqwest::{Proxy, Url};
@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
@@ -21,6 +21,9 @@ const API_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const IMAGE_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 32_768;
 const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+
+mod routes;
+pub use routes::{DEFAULT_API, DEFAULT_IMAGES, RouteKind};
 
 #[derive(Debug, Error)]
 pub enum ReaderError {
@@ -121,18 +124,6 @@ pub struct CatalogItem {
     pub id: u64,
     pub title: String,
     pub author: String,
-}
-
-#[derive(Serialize)]
-pub struct RouteStatus {
-    api: Option<ConnectionStatus>,
-    image: Option<ConnectionStatus>,
-}
-
-#[derive(Serialize)]
-struct ConnectionStatus {
-    milliseconds: u64,
-    status: u16,
 }
 
 #[derive(Deserialize)]
@@ -499,25 +490,6 @@ impl ReaderClient {
         }
     }
 
-    pub fn probe(&self) -> RouteStatus {
-        let probe = |origin: &Url| {
-            let start = Instant::now();
-            self.http
-                .head(origin.clone())
-                .timeout(Duration::from_secs(5))
-                .send()
-                .ok()
-                .map(|response| ConnectionStatus {
-                    milliseconds: start.elapsed().as_millis() as u64,
-                    status: response.status().as_u16(),
-                })
-        };
-        RouteStatus {
-            api: probe(&self.api_origin),
-            image: probe(&self.image_origin),
-        }
-    }
-
     pub fn catalog(
         &self,
         filter: CatalogFilter,
@@ -838,6 +810,16 @@ impl ReaderClient {
             .api_origin
             .join(endpoint)
             .map_err(|_| ReaderError::Configuration)?;
+        let (request, timestamp) = self.signed_request(url, content, form)?;
+        Ok((request.query(query).send()?, timestamp))
+    }
+
+    fn signed_request(
+        &self,
+        url: Url,
+        content: bool,
+        form: Option<&[(&str, &str)]>,
+    ) -> Result<(RequestBuilder, String), ReaderError> {
         let timestamp = timestamp()?;
         let secret = if content {
             "18comicAPPContent"
@@ -849,12 +831,10 @@ impl ReaderClient {
             Some(form) => self.http.post(url).form(form),
             None => self.http.get(url),
         };
-        let response = request
-            .query(query)
+        let request = request
             .header("token", token)
-            .header("tokenparam", format!("{timestamp},{APP_VERSION}"))
-            .send()?;
-        Ok((response, timestamp))
+            .header("tokenparam", format!("{timestamp},{APP_VERSION}"));
+        Ok((request, timestamp))
     }
 }
 
@@ -941,13 +921,17 @@ fn api_data(bytes: &[u8], timestamp: &str) -> Result<Value, ReaderError> {
     }
     let data = response.data.ok_or(ReaderError::Response)?;
     let encoded = data.as_str().ok_or(ReaderError::Response)?;
+    decode_encrypted_json(encoded, &format!("{timestamp}185Hcomic3PAPP7R"))
+}
+
+fn decode_encrypted_json(encoded: &str, key_material: &str) -> Result<Value, ReaderError> {
     let mut payload = STANDARD
         .decode(encoded)
         .map_err(|_| ReaderError::Response)?;
     if payload.is_empty() || !payload.len().is_multiple_of(16) {
         return Err(ReaderError::Response);
     }
-    let key = format!("{:x}", md5::compute(format!("{timestamp}185Hcomic3PAPP7R")));
+    let key = format!("{:x}", md5::compute(key_material));
     let cipher = Aes256::new_from_slice(key.as_bytes()).map_err(|_| ReaderError::Response)?;
     for block in payload.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(block.into());

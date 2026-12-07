@@ -7,10 +7,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
@@ -43,14 +46,17 @@ private data class CommentLine(val id: Long?, val user: String, val username: St
 private const val websiteVerificationMessage = "网页线路要求浏览器验证。请使用可直接登录的官方网页线路。"
 
 @Composable
-internal fun Discussion(gateway: ReaderGateway, album: Long, account: AccountSession?, close: () -> Unit) {
+internal fun Discussion(
+    gateway: ReaderGateway, album: Long, account: AccountSession?,
+    page: Int, pageSize: Int, totalPages: Int, onPage: (Int) -> Unit,
+    onPageInfo: (Int, Int) -> Unit, onPostingChanged: (Boolean) -> Unit,
+    tabsIndex: Int, overview: LazyListScope.() -> Unit,
+) {
+    val listState = rememberLazyListState()
     var rows by remember(album) { mutableStateOf<List<CommentLine>>(emptyList()) }
-    var page by remember(album) { mutableIntStateOf(1) }
     var attempt by remember(album) { mutableIntStateOf(0) }
-    var count by remember(album) { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
-    var more by remember { mutableStateOf(true) }
     var draft by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf<CommentLine?>(null) }
     var website by remember { mutableStateOf("https://18comic.vip") }
@@ -64,7 +70,9 @@ internal fun Discussion(gateway: ReaderGateway, album: Long, account: AccountSes
     fun sendComment() {
         val session = webSession
         if (session == null) { login = true; return }
+        if (sending) return
         sending = true
+        onPostingChanged(true)
         postStatus = ""
         scope.launch {
             try {
@@ -72,14 +80,16 @@ internal fun Discussion(gateway: ReaderGateway, album: Long, account: AccountSes
                 draft = ""
                 reply = null
                 rows = emptyList()
-                count = 0
-                page = 1
+                onPage(1)
                 attempt++
                 postStatus = "已提交评论"
             } catch (canceled: CancellationException) { throw canceled }
             catch (_: WebsiteVerificationRequired) { postStatus = websiteVerificationMessage; webSession = null }
             catch (_: Exception) { postStatus = "提交失败，请检查网页线路或重新登录。"; webSession = null }
-            finally { sending = false }
+            finally {
+                sending = false
+                onPostingChanged(false)
+            }
         }
     }
     LaunchedEffect(gateway, album, page, attempt) {
@@ -89,12 +99,15 @@ internal fun Discussion(gateway: ReaderGateway, album: Long, account: AccountSes
             val data = gateway.comments(album, page)
             val list = data.optJSONArray("list")
             val number = list?.length() ?: 0
-            rows = rows + buildList {
+            rows = buildList {
                 for (index in 0 until number) list?.optJSONObject(index)?.let { addComments(it, this, 0) }
             }
-            count += number
-            val total = data.optString("total").toIntOrNull()
-            more = number > 0 && (total == null || count < total)
+            val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
+            val observedPageSize = if (page == 1 && number > 0) number else pageSize
+            val lastPage = total?.let { pageCountFor(it, observedPageSize) }
+                ?: (page + if (number == observedPageSize) 1 else 0)
+            onPageInfo(observedPageSize, lastPage)
+            if (page > lastPage) onPage(lastPage)
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
@@ -103,48 +116,80 @@ internal fun Discussion(gateway: ReaderGateway, album: Long, account: AccountSes
             loading = false
         }
     }
-    Dialog(onDismissRequest = close) {
-        Surface(shape = MaterialTheme.shapes.large) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("评论", style = MaterialTheme.typography.titleLarge)
-                LazyColumn(Modifier.heightIn(max = if (account != null) 320.dp else 500.dp)) {
-                    items(rows) { comment ->
-                        var visible by remember(comment) { mutableStateOf(!comment.spoiler) }
-                        Column(Modifier.padding(start = (comment.depth * 12).dp, top = 8.dp, bottom = 8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                val avatar by produceState<Bitmap?>(null, gateway, comment.avatar) {
-                                    if (comment.avatar.isNotBlank()) {
-                                        value = try { gateway.avatar(comment.avatar) }
-                                        catch (canceled: CancellationException) { throw canceled }
-                                        catch (_: Exception) { null }
-                                    }
-                                }
-                                avatar?.let { Image(it.asImageBitmap(), contentDescription = null, modifier = Modifier.size(32.dp)) }
-                                if (comment.user.isNotBlank()) Text(comment.user, style = MaterialTheme.typography.labelLarge)
-                            }
-                            if (visible) Text(comment.text) else TextButton(onClick = { visible = true }) { Text("显示剧透") }
-                            if (account != null && comment.id != null) TextButton(onClick = { reply = comment }) { Text("回复") }
-                        }
-                    }
-                    item {
-                        when {
-                            loading -> CircularProgressIndicator(Modifier.padding(12.dp))
-                            failed -> TextButton(onClick = { attempt++ }) { Text("评论加载失败，重试") }
-                            rows.isEmpty() -> Text("暂无评论")
-                            more -> TextButton(onClick = { page++ }) { Text("加载更多评论") }
-                        }
-                    }
+    val threads = remember(rows) {
+        buildList<List<CommentLine>> {
+            var start = 0
+            for (index in 1 until rows.size) {
+                if (rows[index].depth == 0) {
+                    add(rows.subList(start, index))
+                    start = index
                 }
+            }
+            if (rows.isNotEmpty()) add(rows.subList(start, rows.size))
+        }
+    }
+    Column(Modifier.fillMaxHeight()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 14.dp, top = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            overview()
+            item(key = "comment-input") {
                 if (account != null) {
-                    reply?.let { item -> TextButton(onClick = { reply = null }) { Text("回复 ${item.user} · 取消") } }
-                    OutlinedTextField(draft, { draft = it.take(3000) }, modifier = Modifier.fillMaxWidth(),
-                        label = { Text("评论内容") }, minLines = 1, maxLines = 3, enabled = !sending)
-                    Button(enabled = !sending && draft.isNotBlank(), onClick = ::sendComment) { Text("提交评论") }
+                    Column {
+                        reply?.let { item -> TextButton(onClick = { reply = null }) { Text("回复 ${item.user} · 取消") } }
+                        OutlinedTextField(draft, { draft = it.take(3000) }, modifier = Modifier.fillMaxWidth(),
+                            label = { Text("评论内容") }, minLines = 1, maxLines = 3, enabled = !sending)
+                        Button(enabled = !sending && draft.isNotBlank(), onClick = ::sendComment) { Text("提交评论") }
+                    }
                 }
                 if (postStatus.isNotEmpty()) Text(postStatus)
-                TextButton(onClick = close) { Text("关闭") }
+            }
+            when {
+                loading -> item { CircularProgressIndicator(Modifier.padding(12.dp)) }
+                failed -> item { TextButton(onClick = { attempt++ }) { Text("评论加载失败，重试") } }
+                threads.isEmpty() -> item { Text("暂无评论") }
+                else -> {
+                    items(threads) { thread ->
+                        var expanded by remember(thread) { mutableStateOf(false) }
+                        for (comment in if (expanded) thread else thread.take(1)) {
+                            var visible by remember(comment) { mutableStateOf(!comment.spoiler) }
+                            Column(Modifier.padding(start = (comment.depth * 12).dp, top = 8.dp, bottom = 8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    val avatar by produceState<Bitmap?>(null, gateway, comment.avatar) {
+                                        if (comment.avatar.isNotBlank()) {
+                                            value = try { gateway.avatar(comment.avatar) }
+                                            catch (canceled: CancellationException) { throw canceled }
+                                            catch (_: Exception) { null }
+                                        }
+                                    }
+                                    avatar?.let { Image(it.asImageBitmap(), contentDescription = null, modifier = Modifier.size(32.dp)) }
+                                    if (comment.user.isNotBlank()) Text(comment.user, style = MaterialTheme.typography.labelLarge)
+                                }
+                                if (visible) Text(comment.text) else TextButton(onClick = { visible = true }) { Text("显示剧透") }
+                                if (account != null && comment.id != null) {
+                                    TextButton(enabled = !sending, onClick = {
+                                        reply = comment
+                                        scope.launch { listState.scrollToItem(tabsIndex + 1) }
+                                    }) { Text("回复") }
+                                }
+                            }
+                        }
+                        if (thread.size > 1) TextButton(onClick = { expanded = !expanded }) {
+                            Text(if (expanded) "收起回复" else "查看 ${thread.size - 1} 条回复")
+                        }
+                    }
+                }
             }
         }
+        DetailPagination(page, maxOf(page, totalPages), enabled = !loading && !sending, onPage = { target ->
+            onPage(target)
+            if (listState.firstVisibleItemIndex > tabsIndex) {
+                scope.launch { listState.scrollToItem(tabsIndex) }
+            }
+        })
     }
     if (login) Dialog(onDismissRequest = { if (!sending) login = false }) {
         Surface(shape = MaterialTheme.shapes.large) {

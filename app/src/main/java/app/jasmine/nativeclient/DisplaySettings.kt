@@ -1,8 +1,6 @@
 package app.jasmine.nativeclient
 
-import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -99,7 +97,6 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, sa
                     TextButton(enabled = !busy, onClick = { imagePicker.launch(arrayOf("image/*")) }) { Text("选择启动图") }
                     if (option.startupImage != null) TextButton(enabled = !busy, onClick = { option = option.copy(startupImage = null) }) { Text("移除启动图") }
                 }
-                TextButton(onClick = { openReleases(context) }) { Text("查看版本与更新") }
                 if (failed) Text("设置保存失败，请重试。", color = MaterialTheme.colorScheme.error)
                 Row {
                     TextButton(enabled = !busy, onClick = close) { Text("关闭") }
@@ -116,9 +113,4 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, sa
             }
         }
     }
-}
-
-private fun openReleases(context: Context) {
-    val link = Uri.parse("https://github.com/sinSquid/jasmine-kotlin-rust/releases")
-    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, link)) }
 }

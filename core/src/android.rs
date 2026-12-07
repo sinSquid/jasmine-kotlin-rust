@@ -1,5 +1,6 @@
 use crate::reader::{
-    AccountSession, CatalogFilter, Chapter, DiscussionSession, FolderMutation, ReaderClient,
+    AccountSession, CatalogFilter, Chapter, DEFAULT_API, DEFAULT_IMAGES, DiscussionSession,
+    FolderMutation, ReaderClient, RouteKind,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JString};
@@ -8,9 +9,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-
-const API_ORIGIN: &str = "https://www.cdngwc.net";
-const IMAGE_ORIGIN: &str = "https://cdn-msp.jmdanjonproxy.vip";
 
 struct ActiveClient {
     api: String,
@@ -35,7 +33,8 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 enum Operation {
-    Probe,
+    ProbeRoute { kind: RouteKind },
+    RefreshRoutes,
     WeeklyOptions,
     Comments {
         album: u64,
@@ -97,8 +96,24 @@ fn dispatch(input: &str) -> Result<Value, String> {
         return Err("request too large".into());
     }
     let request: Request = serde_json::from_str(input).map_err(|_| "invalid request")?;
-    let api = request.api.as_deref().unwrap_or(API_ORIGIN);
-    let images = request.images.as_deref().unwrap_or(IMAGE_ORIGIN);
+    let api = request.api.as_deref().unwrap_or(DEFAULT_API);
+    let images = request.images.as_deref().unwrap_or(DEFAULT_IMAGES);
+    // Route checks can target a different origin and must never use the account cookie jar.
+    match request.operation {
+        Operation::ProbeRoute { kind } => {
+            let client = ReaderClient::new(api, images, request.proxy.as_deref())
+                .map_err(|error| error.to_string())?;
+            return serde_json::to_value(client.probe_route(kind).map_err(|error| error.to_string())?)
+                .map_err(|_| "invalid reader response".into());
+        }
+        Operation::RefreshRoutes => {
+            let client = ReaderClient::new(api, images, request.proxy.as_deref())
+                .map_err(|error| error.to_string())?;
+            return serde_json::to_value(client.refresh_routes())
+                .map_err(|_| "invalid reader response".into());
+        }
+        _ => {}
+    }
     if let Operation::Login { username, password } = &request.operation {
         let client = ReaderClient::new(api, images, request.proxy.as_deref())
             .map_err(|error| error.to_string())?;
@@ -180,7 +195,7 @@ fn dispatch(input: &str) -> Result<Value, String> {
         Operation::ToggleFavorite { id } => {
             Ok(json!({"favorite": client.toggle_favorite(id).map_err(|error| error.to_string())?}))
         }
-        Operation::Probe => serde_json::to_value(client.probe()),
+        Operation::ProbeRoute { .. } | Operation::RefreshRoutes => return Err("invalid request".into()),
         Operation::Catalog {
             filter,
             page,
