@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
@@ -27,7 +28,6 @@ import kotlin.coroutines.coroutineContext
 internal data class DownloadKey(val account: Long, val album: Long, val chapter: Long) {
     fun arguments() = arrayOf(account.toString(), album.toString(), chapter.toString())
     val workName get() = "chapter-download-$account-$album-$chapter"
-    val bookWorkName get() = "book-download-$account-$album"
 }
 
 internal data class DownloadEntry(
@@ -113,10 +113,22 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         buildList { while (cursor.moveToNext()) add(DownloadKey(account, album, cursor.getLong(0))) }
     }
 
-    fun requeue(key: DownloadKey) {
-        writableDatabase.update("downloads", ContentValues().apply { put("state", "queued") },
-            "$match AND state IN ('failed','account')", key.arguments())
-        changed()
+    fun isPending(key: DownloadKey): Boolean = readableDatabase.query(
+        "downloads", arrayOf("state"), "$match AND state IN ('queued','running')",
+        key.arguments(), null, null, null,
+    ).use { it.moveToFirst() }
+
+    fun requeue(key: DownloadKey): Boolean {
+        val updated = writableDatabase.update("downloads", ContentValues().apply { put("state", "queued") },
+            "$match AND state IN ('failed','account')", key.arguments()) > 0
+        if (updated) changed()
+        return updated
+    }
+
+    fun schedulingFailed(key: DownloadKey) {
+        val updated = writableDatabase.update("downloads", ContentValues().apply { put("state", "failed") },
+            "$match AND state='queued'", key.arguments()) > 0
+        if (updated) changed()
     }
 
     fun manifest(key: DownloadKey): Chapter? = readableDatabase.query(
@@ -193,73 +205,110 @@ internal class OfflineDownloads(
         for (chapter in chapters) {
             val key = DownloadKey(account ?: 0L, album.id, chapter.id)
             store.enqueue(key, album.title, chapter.title)
-            store.requeue(key)
+            schedule(key)
         }
-        chapters.firstOrNull()?.let { schedule(DownloadKey(account ?: 0L, album.id, it.id)) }
     }
 
-    suspend fun retry(key: DownloadKey) = withContext(Dispatchers.IO) { store.requeue(key); schedule(key) }
+    suspend fun retry(key: DownloadKey) = withContext(Dispatchers.IO) { schedule(key) }
 
     private fun schedule(key: DownloadKey) {
-        val work = OneTimeWorkRequestBuilder<BookDownloadWorker>()
-            .setInputData(workDataOf("account" to key.account, "album" to key.album,
-                "api" to settings.api, "fixtureApi" to fixtureApi, "fixtureImages" to fixtureImages))
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .build()
-        workManager.enqueueUniqueWork(key.bookWorkName, ExistingWorkPolicy.APPEND_OR_REPLACE, work).result.get()
+        val requeued = store.requeue(key)
+        if (!requeued && !store.isPending(key)) return
+        val routes = workDataOf("api" to settings.api, "fixtureApi" to fixtureApi, "fixtureImages" to fixtureImages)
+        // A failed chapter can be retried before its previous Worker returns.
+        val policy = if (requeued) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
+        try {
+            enqueueChapter(workManager, key, routes, policy)
+        } catch (error: Exception) {
+            store.schedulingFailed(key)
+            throw error
+        }
     }
 }
 
+private fun enqueueChapter(
+    workManager: WorkManager,
+    key: DownloadKey,
+    routes: Data,
+    policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP,
+) {
+    val input = Data.Builder().putAll(routes)
+        .putLong("account", key.account)
+        .putLong("album", key.album)
+        .putLong("chapter", key.chapter)
+        .build()
+    val work = OneTimeWorkRequestBuilder<ChapterDownloadWorker>()
+        .setInputData(input)
+        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .build()
+    workManager.enqueueUniqueWork(key.workName, policy, work).result.get()
+}
+
+// WorkManager persists the original class name across APK upgrades.
 class BookDownloadWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val account = inputData.getLong("account", -1)
+        val album = inputData.getLong("album", 0)
+        if (account < 0 || album <= 0) return@withContext Result.failure()
+        try {
+            OfflineStore(applicationContext).use { store ->
+                val manager = WorkManager.getInstance(applicationContext)
+                for (key in store.pending(account, album)) {
+                    coroutineContext.ensureActive()
+                    enqueueChapter(manager, key, inputData)
+                }
+            }
+            Result.success()
+        } catch (canceled: CancellationException) {
+            throw canceled
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+}
+
+class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result = slots.withPermit {
         withContext(Dispatchers.IO) {
             val account = inputData.getLong("account", -1)
             val album = inputData.getLong("album", 0)
-            if (account < 0 || album <= 0) return@withContext Result.failure()
+            val chapterId = inputData.getLong("chapter", 0)
+            if (account < 0 || album <= 0 || chapterId <= 0) return@withContext Result.failure()
+            val key = DownloadKey(account, album, chapterId)
             OfflineStore(applicationContext).use { store ->
-                val chapters = store.pending(account, album)
-                if (chapters.isEmpty()) return@withContext Result.success()
-                val gateway = try {
+                if (!store.isPending(key)) return@withContext Result.success()
+                try {
                     val preferences = PrivatePreferences(applicationContext)
                     val settings = NetworkSettings.decode(preferences.load(NetworkSettings.key))
                     val session = AccountSession.decode(preferences.load(AccountSession.key)).takeIf { account != 0L }
                     if ((session?.uid ?: 0L) != account ||
                         settings.origin(NetworkRoute.Api) != NetworkSettings.apiOrigin(inputData.getString("api"))
                     ) {
-                        chapters.forEach { store.state(it, "account") }
+                        store.state(key, "account")
                         return@withContext Result.success()
                     }
-                    ReaderGateway(
+                    val gateway = ReaderGateway(
                         ReaderCache(applicationContext.cacheDir.resolve("reader")),
                         (if (BuildConfig.DEBUG) inputData.getString("fixtureApi") else null) ?: settings.api.ifEmpty { null },
                         (if (BuildConfig.DEBUG) inputData.getString("fixtureImages") else null) ?: settings.images.ifEmpty { null },
                         settings.proxy.ifEmpty { null }, session,
                     )
+                    val root = applicationContext.filesDir.resolve("offline-images").resolve(account.toString())
+                    store.state(key, "running")
+                    val chapter = store.manifest(key) ?: gateway.chapter(key.album, key.chapter)
+                        .also { store.saveManifest(key, it) }
+                    val existing = store.pages(key)
+                    for (index in 0 until chapter.pageCount) {
+                        coroutineContext.ensureActive()
+                        if (existing[index]?.file?.isFile == true) continue
+                        val page = gateway.downloadPage(chapter, index, root)
+                        store.savePage(key, index, page)
+                    }
+                    store.state(key, "ready")
                 } catch (canceled: CancellationException) {
                     throw canceled
                 } catch (_: Exception) {
-                    chapters.forEach { store.state(it, "failed") }
-                    return@withContext Result.success()
-                }
-                val root = applicationContext.filesDir.resolve("offline-images").resolve(account.toString())
-                for (key in chapters) {
-                    try {
-                        coroutineContext.ensureActive()
-                        store.state(key, "running")
-                        val chapter = store.manifest(key) ?: gateway.chapter(key.album, key.chapter).also { store.saveManifest(key, it) }
-                        val existing = store.pages(key)
-                        for (index in 0 until chapter.pageCount) {
-                            coroutineContext.ensureActive()
-                            if (existing[index]?.file?.isFile == true) continue
-                            val page = gateway.downloadPage(chapter, index, root)
-                            store.savePage(key, index, page)
-                        }
-                        store.state(key, "ready")
-                    } catch (canceled: CancellationException) {
-                        throw canceled
-                    } catch (_: Exception) {
-                        store.state(key, "failed")
-                    }
+                    store.state(key, "failed")
                 }
                 Result.success()
             }

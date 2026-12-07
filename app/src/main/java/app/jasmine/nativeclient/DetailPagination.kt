@@ -1,7 +1,6 @@
 package app.jasmine.nativeclient
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -9,8 +8,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -29,8 +27,10 @@ internal fun pageCountFor(items: Int, pageSize: Int): Int =
 @Composable
 internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enabled: Boolean = true) {
     var selecting by remember { mutableStateOf(false) }
-    Column {
-        HorizontalDivider()
+    JasmineGlass(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(18.dp),
+    ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -42,10 +42,10 @@ internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enab
         }
     }
     if (selecting) {
-        AlertDialog(
+        JasmineDialog(
             onDismissRequest = { selecting = false },
-            title = { Text("选择页码") },
-            text = {
+            title = "选择页码",
+            content = {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(78.dp),
                     modifier = Modifier.heightIn(max = 320.dp),
@@ -60,7 +60,7 @@ internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enab
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { selecting = false }) { Text("关闭") } },
+            actions = { TextButton(onClick = { selecting = false }) { Text("关闭") } },
         )
     }
 }

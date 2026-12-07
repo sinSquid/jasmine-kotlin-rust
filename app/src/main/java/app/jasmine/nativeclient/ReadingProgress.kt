@@ -130,10 +130,16 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
 
     suspend fun recent(account: Long?): ReadingPosition? = withContext(Dispatchers.IO) { positions(account, "1").firstOrNull() }
 
-    private fun positions(account: Long?, limit: String? = null): List<ReadingPosition> =
+    suspend fun forAlbum(account: Long?, albumId: Long): ReadingPosition? = withContext(Dispatchers.IO) {
+        positions(account, albumId = albumId).firstOrNull()
+    }
+
+    private fun positions(account: Long?, limit: String? = null, albumId: Long? = null): List<ReadingPosition> =
         readableDatabase.query(
             "reading_progress", arrayOf("album_id", "album_title", "chapter_id", "page"),
-            "account_id = ?", arrayOf((account ?: 0L).toString()), null, null, "updated_at DESC, album_id DESC", limit,
+            if (albumId == null) "account_id = ?" else "account_id = ? AND album_id = ?",
+            listOfNotNull((account ?: 0L).toString(), albumId?.toString()).toTypedArray(),
+            null, null, "updated_at DESC, album_id DESC", limit,
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) add(ReadingPosition(cursor.getLong(0), cursor.getString(1), cursor.getLong(2), cursor.getInt(3)))

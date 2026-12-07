@@ -16,8 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -87,8 +86,8 @@ internal fun OfflineShelf(
         }
     }
     exporting?.let { entry ->
-        AlertDialog(onDismissRequest = { exporting = null }, title = { Text("选择导出格式") },
-            text = {
+        JasmineDialog(onDismissRequest = { exporting = null }, title = "选择导出格式",
+            scrollable = true, content = {
                 Column {
                     ExportFormat.entries.filter { it != ExportFormat.Xlsx }.forEach { format ->
                         TextButton(onClick = {
@@ -99,17 +98,18 @@ internal fun OfflineShelf(
                         }) { Text(format.label) }
                     }
                 }
-            }, confirmButton = { TextButton(onClick = { exporting = null }) { Text("取消") } })
+            }, actions = { TextButton(onClick = { exporting = null }) { Text("取消") } })
     }
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        AssistChip(enabled = !transferBusy, onClick = { importZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "application/vnd.comicbook+zip")) }, label = { Text("导入 ZIP/CBZ") })
-        AssistChip(enabled = !transferBusy, onClick = { importFolder.launch(null) }, label = { Text("导入图片目录") })
-        if (account > 0) AssistChip(enabled = !transferBusy, onClick = {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = jasmineGutter - 8.dp)) {
+        TextButton(enabled = !transferBusy, onClick = {
+            importZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "application/vnd.comicbook+zip"))
+        }) { Text("导入 ZIP/CBZ") }
+        TextButton(enabled = !transferBusy, onClick = { importFolder.launch(null) }) { Text("导入图片目录") }
+        if (account > 0) TextButton(enabled = !transferBusy, onClick = {
             target = null to ExportFormat.Xlsx
             exportFile.launch("收藏.xlsx")
-        }, label = { Text("导出收藏") })
+        }) { Text("导出收藏") }
     }
     if (status.isNotEmpty()) Text(status, Modifier.padding(horizontal = 20.dp), color = colors.primary)
     if (entries.isEmpty()) {
@@ -124,42 +124,41 @@ internal fun OfflineShelf(
     LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items(entries, key = { it.key.workName }) { entry ->
-            Surface(shape = RoundedCornerShape(16.dp), color = colors.surface) {
-              Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Surface(shape = RoundedCornerShape(12.dp), color = colors.primaryContainer) {
-                        Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                            JasmineIcon(JasmineGlyph.Book, color = colors.primary)
+                Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Surface(shape = RoundedCornerShape(10.dp), color = colors.surfaceContainerLow) {
+                            Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                                JasmineIcon(JasmineGlyph.Book, color = colors.primary)
+                            }
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(entry.albumTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            if (entry.chapterTitle != entry.albumTitle) Text(entry.chapterTitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
                     }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(entry.albumTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        if (entry.chapterTitle != entry.albumTitle) Text(entry.chapterTitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    val stateLabel = when (entry.state) {
+                            "ready" -> "已下载"
+                            "failed" -> "下载失败"
+                            "account" -> "请切回任务所属账号或线路"
+                            "running" -> "下载中"
+                            else -> "等待下载"
                     }
-                }
-                val stateLabel = when (entry.state) {
-                        "ready" -> "已下载"
-                        "failed" -> "下载失败"
-                        "account" -> "请切回任务所属账号或线路"
-                        "running" -> "下载中"
-                        else -> "等待下载"
-                }
-                val pages = if (entry.total > 0) " ${entry.done}/${entry.total} 页" else ""
-                if (entry.state == "running" && entry.total > 0) {
-                    LinearProgressIndicator(progress = { (entry.done.toFloat() / entry.total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(stateLabel + pages, color = if (entry.state == "ready") colors.primary else colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                    if (entry.state == "ready") {
-                        TextButton(enabled = !busy, onClick = { open(entry) }) { Text("离线阅读") }
-                        TextButton(enabled = !transferBusy, onClick = { exporting = entry }) { Text("导出") }
-                    } else if (entry.state in setOf("failed", "account", "queued")) {
-                        TextButton(enabled = !busy, onClick = { retry(entry.key) }) { Text("重试下载") }
+                    val pages = if (entry.total > 0) " ${entry.done}/${entry.total} 页" else ""
+                    if (entry.state == "running" && entry.total > 0) {
+                        LinearProgressIndicator(progress = { (entry.done.toFloat() / entry.total).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
                     }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stateLabel + pages, color = if (entry.state == "ready") colors.primary else colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        if (entry.state == "ready") {
+                            TextButton(enabled = !busy, onClick = { open(entry) }) { Text("离线阅读") }
+                            TextButton(enabled = !transferBusy, onClick = { exporting = entry }) { Text("导出") }
+                        } else if (entry.state in setOf("failed", "account", "queued")) {
+                            TextButton(enabled = !busy, onClick = { retry(entry.key) }) { Text("重试下载") }
+                        }
+                    }
+                    HorizontalDivider(color = colors.outlineVariant)
                 }
-              }
-            }
         }
     }
 }

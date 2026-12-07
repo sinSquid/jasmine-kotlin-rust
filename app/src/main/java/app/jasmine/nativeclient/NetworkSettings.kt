@@ -1,19 +1,21 @@
 package app.jasmine.nativeclient
 
+import android.widget.Toast
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -26,21 +28,30 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.util.Locale
 
 internal enum class NetworkRoute(val title: String, val defaultOrigin: String, val initialHosts: List<String>) {
-    Api("API", "https://www.cdngwc.net", listOf(
+    Api("API 线路", "https://www.cdngwc.net", listOf(
         "www.cdnutc.cc", "www.cdnbtd.cc", "www.cdngwc.net", "www.cdngwc.club",
     )),
-    Images("图源", "https://cdn-msp.jmdanjonproxy.vip", listOf(
+    Images("图源线路", "https://cdn-msp.jmdanjonproxy.vip", listOf(
         "cdn-msp.jmdanjonproxy.vip", "cdn-msp2.jmdanjonproxy.vip", "cdn-msp3.jmdanjonproxy.vip",
         "cdn-msp12.jmdanjonproxy.xyz", "cdn-msp.jmapiproxy1.cc", "cdn-msp.jmapiproxy3.cc",
         "cdn-msp2.jmapiproxy1.cc", "cdn-msp2.jmapiproxy3.cc", "cdn-msp3.jmapiproxy3.cc",
@@ -119,8 +130,8 @@ internal data class RouteDirectory(
 
     fun custom(route: NetworkRoute): List<String> = if (route == NetworkRoute.Api) customApi else customImages
 
-    fun withCustom(route: NetworkRoute, hosts: List<String>): RouteDirectory =
-        if (route == NetworkRoute.Api) copy(customApi = hosts) else copy(customImages = hosts)
+    fun hosts(route: NetworkRoute, selected: String): List<String> =
+        (listOf(route.defaultOrigin) + official(route) + custom(route) + selected).distinct()
 
     fun encode(): String = JSONObject()
         .put("api", JSONArray(api))
@@ -162,6 +173,11 @@ private fun JSONObject.origins(key: String): List<String> {
     return (0 until values.length()).mapNotNull { httpsOrigin(values.optString(it, "")) }.distinct()
 }
 
+private data class RouteMeasurement(val milliseconds: Long, val httpStatus: Int) {
+    val usable: Boolean get() = httpStatus in 200..299
+    val label: String get() = "$milliseconds ms · HTTP $httpStatus"
+}
+
 @Composable
 internal fun NetworkDialog(
     saved: NetworkSettings,
@@ -175,12 +191,20 @@ internal fun NetworkDialog(
 ) {
     var settings by remember { mutableStateOf(saved) }
     var directory by remember { mutableStateOf<RouteDirectory?>(null) }
-    var picker by remember { mutableStateOf<NetworkRoute?>(null) }
-    var status by remember { mutableStateOf("") }
+    var expanded by remember { mutableStateOf<NetworkRoute?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var measuring by remember { mutableStateOf<Pair<NetworkRoute, String>?>(null) }
+    var selectingBest by remember { mutableStateOf(false) }
+    var measurements by remember { mutableStateOf(emptyMap<Pair<NetworkRoute, String>, RouteMeasurement?>()) }
     val scope = rememberCoroutineScope()
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
 
     LaunchedEffect(Unit) { directory = loadDirectory() }
+
+    fun showResult(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
 
     fun runOperation(action: suspend () -> Unit) {
         if (busy) return
@@ -191,216 +215,192 @@ internal fun NetworkDialog(
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
-                status = "操作失败，请重试。"
+                showResult("操作失败，请重试")
             } finally {
                 busy = false
             }
         }
     }
 
-    fun validSettings(): NetworkSettings? = settings.validated().also {
-        if (it == null) status = "请输入有效的代理地址。"
-    }
-
-    val routes = directory
-    val selectedRoute = picker
-    if (selectedRoute != null && routes != null) {
-        RoutePicker(
-            route = selectedRoute,
-            selected = settings.origin(selectedRoute),
-            directory = routes,
-            onClose = { picker = null },
-            onSelect = {
-                settings = settings.withOrigin(selectedRoute, it)
-                picker = null
-            },
-            onCustomChanged = { next ->
-                saveDirectory(next)
-                directory = next
-                val chosen = settings.origin(selectedRoute)
-                if (chosen in routes.custom(selectedRoute) && chosen !in next.custom(selectedRoute) &&
-                    chosen !in next.official(selectedRoute)
-                ) {
-                    settings = settings.withOrigin(selectedRoute, selectedRoute.defaultOrigin)
-                }
-            },
-            probe = { origin ->
-                val candidate = settings.withOrigin(selectedRoute, origin).validated()
-                if (candidate == null) "代理地址无效" else {
-                    val result = probe(candidate, selectedRoute)
-                    "${result.getLong("milliseconds")} ms（HTTP ${result.getInt("status")}）"
-                }
-            },
-        )
-        return
-    }
-
-    Dialog(onDismissRequest = { if (!busy) onClose() }) {
-        Surface(shape = MaterialTheme.shapes.large) {
-            Column(
-                Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("网络设置", style = MaterialTheme.typography.titleLarge)
-                for (route in NetworkRoute.entries) {
-                    TextButton(
-                        enabled = !busy && routes != null,
-                        onClick = { picker = route },
-                    ) {
-                        Column(Modifier.fillMaxWidth()) {
-                            Text("${route.title}线路")
-                            Text(settings.origin(route).removePrefix("https://"), style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    settings.proxy, { settings = settings.copy(proxy = it) },
-                    modifier = Modifier.fillMaxWidth(), label = { Text("代理地址") },
-                    visualTransformation = PasswordVisualTransformation(), singleLine = true, enabled = !busy,
-                )
-                Text("代理留空时直连。切换线路后点保存。")
-                TextButton(enabled = !busy && routes != null, onClick = {
-                    val candidate = validSettings() ?: return@TextButton
-                    runOperation {
-                        status = "正在更新 API 和图源线路…"
-                        val result = refresh(candidate)
-                        val previous = checkNotNull(routes)
-                        val next = previous.copy(
-                            api = result.api.ifEmpty { previous.api },
-                            images = result.images.ifEmpty { previous.images },
-                        )
-                        if (next != routes) saveDirectory(next)
-                        directory = next
-                        status = listOf("API" to result.api, "图源" to result.images).joinToString("\n") { (name, hosts) ->
-                            if (hosts.isEmpty()) "${name}更新失败，保留原列表。"
-                            else "${name}已更新，${hosts.size} 条线路。"
-                        }
-                    }
-                }) { Text("更新分流") }
-                TextButton(enabled = !busy, onClick = {
-                    runOperation {
-                        clearCache()
-                        status = "已清理阅读缓存。"
-                    }
-                }) { Text("清理阅读缓存") }
-                if (status.isNotEmpty()) Text(status)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(enabled = !busy, onClick = onClose) { Text("关闭") }
-                    Button(enabled = !busy, onClick = {
-                        val candidate = validSettings() ?: return@Button
-                    runOperation {
-                        if (routes != null && (routes.customApi.isNotEmpty() || routes.customImages.isNotEmpty())) {
-                            saveDirectory(routes)
-                        }
-                        onSave(candidate)
-                    }
-                    }) { Text("保存") }
-                }
-            }
+    suspend fun measureRoute(base: NetworkSettings, route: NetworkRoute, origin: String): RouteMeasurement? {
+        return try {
+            val result = probe(base.withOrigin(route, origin), route)
+            RouteMeasurement(result.getLong("milliseconds"), result.getInt("status"))
+        } catch (canceled: CancellationException) {
+            throw canceled
+        } catch (_: Exception) {
+            null
         }
     }
-}
 
-@Composable
-private fun RoutePicker(
-    route: NetworkRoute,
-    selected: String,
-    directory: RouteDirectory,
-    onClose: () -> Unit,
-    onSelect: (String) -> Unit,
-    onCustomChanged: suspend (RouteDirectory) -> Unit,
-    probe: suspend (String) -> String,
-) {
-    val scope = rememberCoroutineScope()
-    var input by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("") }
-    var editing by remember { mutableStateOf(false) }
-    var measuring by remember { mutableStateOf<String?>(null) }
-    var measurements by remember { mutableStateOf(emptyMap<String, String>()) }
-    val custom = directory.custom(route)
-    val official = directory.official(route)
-    val hosts = (listOf(selected, route.defaultOrigin) + official + custom).distinct()
-
-    fun changeCustom(hosts: List<String>) {
-        editing = true
+    fun measure(route: NetworkRoute, origin: String) {
+        if (busy || measuring != null) return
+        val key = route to origin
+        measuring = key
         scope.launch {
             try {
-                onCustomChanged(directory.withCustom(route, hosts))
-                input = ""
-                status = ""
-            } catch (canceled: CancellationException) {
-                throw canceled
-            } catch (_: Exception) {
-                status = "无法保存自定义线路。"
+                measurements = measurements + (key to measureRoute(settings, route, origin))
             } finally {
-                editing = false
+                measuring = null
             }
         }
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!editing) onClose() },
-        title = { Text("${route.title}线路") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+    suspend fun selectBest(routes: RouteDirectory) {
+        val startingSettings = settings
+        val candidates = NetworkRoute.entries.associateWith { route ->
+            val selected = startingSettings.origin(route)
+            // Prefer the current choice when the measured times tie.
+            (listOf(selected) + routes.hosts(route, selected)).distinct()
+        }
+        val permits = Semaphore(4)
+        val results = coroutineScope {
+            candidates.flatMap { (route, hosts) ->
+                hosts.map { origin ->
+                    async { (route to origin) to permits.withPermit { measureRoute(startingSettings, route, origin) } }
+                }
+            }.awaitAll().toMap()
+        }
+        measurements = results
+
+        val unavailable = mutableListOf<String>()
+        var best = startingSettings
+        for ((route, hosts) in candidates) {
+            val fastest = hosts.mapNotNull { origin ->
+                val result = results[route to origin]
+                if (result?.usable == true) origin to result.milliseconds else null
+            }.minByOrNull { it.second }
+            if (fastest == null) unavailable += route.title
+            else best = best.withOrigin(route, fastest.first)
+        }
+        settings = best
+        showResult(when (unavailable.size) {
+            0 -> "已选优，保存后生效"
+            1 -> "${unavailable.single()}无可用线路，另一组已选优"
+            else -> "两组均无可用线路"
+        })
+    }
+
+    JasmineDialog(
+        title = "网络设置",
+        onDismissRequest = { if (!busy) onClose() },
+        scrollable = true,
+        frosted = true,
+        actions = {
+            TextButton(enabled = !busy, onClick = onClose) { Text("关闭") }
+            Button(enabled = !busy, onClick = { runOperation { onSave(settings) } }) { Text("保存") }
+        },
+    ) {
+        val routeRowHeight = 52.dp
+        val maxVisibleRoutes = 5
+        for (route in NetworkRoute.entries) {
+            val selected = settings.origin(route)
+            val open = expanded == route
+            Surface(
+                onClick = { expanded = if (open) null else route },
+                enabled = !busy && directory != null,
+                modifier = Modifier.fillMaxWidth().semantics {
+                    stateDescription = if (open) "已展开" else "已收起"
+                },
+                shape = RoundedCornerShape(14.dp),
+                color = if (open) colors.surfaceContainerHigh else colors.surfaceContainerLow,
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(route.title, style = MaterialTheme.typography.titleMedium)
+                        Text(selected.removePrefix("https://"), color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    JasmineIcon(JasmineGlyph.Next, Modifier.rotate(if (open) 90f else 0f),
+                        color = colors.onSurfaceVariant)
+                }
+            }
+            val routes = directory
+            if (open && routes != null) {
+                val hosts = routes.hosts(route, selected)
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = routeRowHeight * maxVisibleRoutes)) {
                     items(hosts, key = { it }) { origin ->
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(
-                                enabled = !editing,
-                                onClick = { onSelect(origin) },
-                                modifier = Modifier.weight(1f),
+                        val key = route to origin
+                        val note = when {
+                            measuring == key -> "测速中…"
+                            key in measurements -> measurements[key]?.label ?: "连接失败"
+                            else -> null
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                Modifier.weight(1f).heightIn(min = routeRowHeight)
+                                    .selectable(
+                                        selected = origin == selected, enabled = !busy, role = Role.RadioButton,
+                                        onClick = { settings = settings.withOrigin(route, origin) },
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Column(Modifier.fillMaxWidth()) {
-                                    Text(origin.removePrefix("https://"))
-                                    val note = when {
-                                        measuring == origin -> "测速中…"
-                                        origin == selected -> "已选 · ${measurements[origin].orEmpty()}".trimEnd(' ', '·')
-                                        origin in custom -> "自定义 · ${measurements[origin].orEmpty()}".trimEnd(' ', '·')
-                                        else -> measurements[origin].orEmpty()
-                                    }
-                                    if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall)
+                                RadioButton(selected = origin == selected, onClick = null, enabled = !busy)
+                                Column(Modifier.weight(1f)) {
+                                    Text(origin.removePrefix("https://"), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                 }
                             }
-                            TextButton(enabled = measuring == null && !editing, onClick = {
-                                measuring = origin
-                                scope.launch {
-                                    try {
-                                        measurements = measurements + (origin to probe(origin))
-                                    } catch (canceled: CancellationException) {
-                                        throw canceled
-                                    } catch (_: Exception) {
-                                        measurements = measurements + (origin to "连接失败")
-                                    } finally {
-                                        measuring = null
-                                    }
-                                }
-                            }) { Text("测速") }
-                            if (origin in custom) {
-                                TextButton(enabled = !editing, onClick = {
-                                    changeCustom(custom - origin)
-                                }) { Text("移除") }
+                            TextButton(enabled = !busy && measuring == null, onClick = { measure(route, origin) }) {
+                                Text("测速")
                             }
                         }
                     }
                 }
-                OutlinedTextField(
-                    input, { input = it }, modifier = Modifier.fillMaxWidth(), enabled = !editing,
-                    singleLine = true, label = { Text("自定义域名") },
-                )
-                if (status.isNotEmpty()) Text(status)
             }
-        },
-        dismissButton = { TextButton(enabled = !editing, onClick = onClose) { Text("返回") } },
-        confirmButton = {
-            TextButton(enabled = !editing && input.isNotBlank(), onClick = {
-                val origin = httpsOrigin(input)
-                when {
-                    origin == null -> status = "请输入有效的 HTTPS 域名。"
-                    origin in official || origin == route.defaultOrigin || origin in custom -> status = "此线路已在列表中。"
-                    else -> changeCustom(custom + origin)
+        }
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+        ) {
+            val previous = directory
+            val actionColors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant)
+            TextButton(
+                enabled = !busy && measuring == null && previous != null,
+                colors = actionColors,
+                onClick = {
+                    if (previous == null) return@TextButton
+                    runOperation {
+                        selectingBest = true
+                        try {
+                            selectBest(previous)
+                        } finally {
+                            selectingBest = false
+                        }
+                    }
+                },
+            ) { Text(if (selectingBest) "选优中…" else "一键选优") }
+            TextButton(enabled = !busy && previous != null, colors = actionColors, onClick = {
+                if (previous == null) return@TextButton
+                runOperation {
+                    val result = refresh(settings)
+                    val next = previous.copy(
+                        api = result.api.ifEmpty { previous.api },
+                        images = result.images.ifEmpty { previous.images },
+                    )
+                    if (next != previous) saveDirectory(next)
+                    directory = next
+                    val summary = listOf("API" to result.api, "图源" to result.images).joinToString(" · ") { (name, hosts) ->
+                        if (hosts.isEmpty()) "${name}更新失败" else "${name}已更新 ${hosts.size} 条"
+                    }
+                    showResult(summary)
                 }
-            }) { Text("添加") }
-        },
-    )
+            }) { Text("更新分流") }
+            TextButton(enabled = !busy, colors = actionColors, onClick = {
+                runOperation {
+                    clearCache()
+                    showResult("已清理阅读缓存")
+                }
+            }) { Text("清理阅读缓存") }
+        }
+    }
 }

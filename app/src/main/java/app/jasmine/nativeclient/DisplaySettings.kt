@@ -3,15 +3,9 @@ package app.jasmine.nativeclient
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -24,8 +18,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -79,38 +71,38 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, sa
             if (granted) option = option.copy(startupImage = uri.toString()) else failed = true
         }
     }
-    Dialog(onDismissRequest = { if (!busy) close() }) {
-        Surface(shape = MaterialTheme.shapes.large) {
-            Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("应用与阅读设置", style = MaterialTheme.typography.titleLarge)
-                Text("主题")
-                CatalogMenu(AppTheme.entries.map { it to it.label }, option.theme) { option = option.copy(theme = it) }
-                Text("阅读模式")
-                CatalogMenu(ReaderLayout.entries.map { it to it.label }, option.layout) { option = option.copy(layout = it) }
-                Text("阅读方向")
-                CatalogMenu(ReaderDirection.entries.map { it to it.label }, option.direction) { option = option.copy(direction = it) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("音量键翻页", Modifier.weight(1f))
-                    Switch(option.volumeKeys, onCheckedChange = { option = option.copy(volumeKeys = it) })
+    JasmineDialog(
+        title = "应用与阅读设置",
+        onDismissRequest = { if (!busy) close() },
+        scrollable = true,
+        frosted = true,
+        actions = {
+            TextButton(enabled = !busy, onClick = close) { Text("关闭") }
+            Button(enabled = !busy, onClick = {
+                busy = true
+                scope.launch {
+                    try { save(option) }
+                    catch (canceled: CancellationException) { throw canceled }
+                    catch (_: Exception) { failed = true }
+                    finally { busy = false }
                 }
-                Row {
-                    TextButton(enabled = !busy, onClick = { imagePicker.launch(arrayOf("image/*")) }) { Text("选择启动图") }
-                    if (option.startupImage != null) TextButton(enabled = !busy, onClick = { option = option.copy(startupImage = null) }) { Text("移除启动图") }
-                }
-                if (failed) Text("设置保存失败，请重试。", color = MaterialTheme.colorScheme.error)
-                Row {
-                    TextButton(enabled = !busy, onClick = close) { Text("关闭") }
-                    Button(enabled = !busy, onClick = {
-                        busy = true
-                        scope.launch {
-                            try { save(option) }
-                            catch (canceled: CancellationException) { throw canceled }
-                            catch (_: Exception) { failed = true }
-                            finally { busy = false }
-                        }
-                    }) { Text("保存") }
-                }
-            }
+            }) { Text("保存") }
+        },
+    ) {
+        Text("主题")
+        CatalogMenu(AppTheme.entries.map { it to it.label }, option.theme) { option = option.copy(theme = it) }
+        Text("阅读模式")
+        CatalogMenu(ReaderLayout.entries.map { it to it.label }, option.layout) { option = option.copy(layout = it) }
+        Text("阅读方向")
+        CatalogMenu(ReaderDirection.entries.map { it to it.label }, option.direction) { option = option.copy(direction = it) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("音量键翻页", Modifier.weight(1f))
+            Switch(option.volumeKeys, onCheckedChange = { option = option.copy(volumeKeys = it) })
         }
+        Row {
+            TextButton(enabled = !busy, onClick = { imagePicker.launch(arrayOf("image/*")) }) { Text("选择启动图") }
+            if (option.startupImage != null) TextButton(enabled = !busy, onClick = { option = option.copy(startupImage = null) }) { Text("移除启动图") }
+        }
+        if (failed) Text("设置保存失败，请重试。", color = MaterialTheme.colorScheme.error)
     }
 }

@@ -51,6 +51,23 @@ internal class ReaderGateway(
         invoke(JSONObject().put("method", "weekly_options"))
     }
 
+    suspend fun catalogDirectory(): CatalogDirectory = withContext(background) {
+        val data = invoke(JSONObject().put("method", "catalog_directory"))
+        val categories = data.getJSONArray("categories")
+        val blocks = data.getJSONArray("blocks")
+        CatalogDirectory(
+            categories = List(categories.length()) { index ->
+                val category = categories.getJSONObject(index)
+                category.getString("slug") to category.getString("name")
+            },
+            blocks = List(blocks.length()) { index ->
+                val block = blocks.getJSONObject(index)
+                val tags = block.getJSONArray("content")
+                block.getString("title") to List(tags.length()) { tags.getString(it) }
+            },
+        )
+    }
+
     suspend fun comments(album: Long, page: Int): JSONObject = withContext(background) {
         invoke(JSONObject().put("method", "comments").put("album", album).put("page", page))
     }
@@ -66,8 +83,12 @@ internal class ReaderGateway(
             includeAccount = false)
     }
 
-    suspend fun checkIn(): String = withContext(background) {
-        invoke(JSONObject().put("method", "check_in")).getString("message")
+    suspend fun dailyCheckInStatus(day: Int): Boolean = withContext(background) {
+        invoke(JSONObject().put("method", "daily_check_in_status").put("day", day)).getBoolean("signed")
+    }
+
+    suspend fun checkIn(day: Int): String = withContext(background) {
+        invoke(JSONObject().put("method", "check_in").put("day", day)).getString("message")
     }
 
     suspend fun login(username: String, password: String): AccountSession = withContext(background) {

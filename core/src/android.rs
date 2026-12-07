@@ -36,6 +36,7 @@ enum Operation {
     ProbeRoute { kind: RouteKind },
     RefreshRoutes,
     WeeklyOptions,
+    CatalogDirectory,
     Comments {
         album: u64,
         page: u32,
@@ -53,7 +54,8 @@ enum Operation {
         reply: Option<u64>,
         author: String,
     },
-    CheckIn,
+    DailyCheckInStatus { day: u8 },
+    CheckIn { day: u8 },
     Login {
         username: String,
         password: String,
@@ -185,11 +187,17 @@ fn dispatch(input: &str) -> Result<Value, String> {
         Operation::WeeklyOptions => {
             Ok(client.weekly_options().map_err(|error| error.to_string())?)
         }
+        Operation::CatalogDirectory => Ok(client
+            .catalog_directory()
+            .map_err(|error| error.to_string())?),
         Operation::Comments { album, page } => Ok(client
             .comments(album, page)
             .map_err(|error| error.to_string())?),
-        Operation::CheckIn => {
-            Ok(json!({"message":client.check_in().map_err(|error| error.to_string())?}))
+        Operation::DailyCheckInStatus { day } => {
+            Ok(json!({"signed":client.daily_check_in_status(day).map_err(|error| error.to_string())?}))
+        }
+        Operation::CheckIn { day } => {
+            Ok(json!({"message":client.check_in(day).map_err(|error| error.to_string())?}))
         }
         Operation::Login { .. } => return Err("invalid request".into()),
         Operation::ToggleFavorite { id } => {

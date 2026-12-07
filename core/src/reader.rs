@@ -226,6 +226,10 @@ impl ReaderClient {
         self.read_api("week", &[])
     }
 
+    pub fn catalog_directory(&self) -> Result<Value, ReaderError> {
+        self.read_api("categories", &[])
+    }
+
     pub fn comments(&self, album: u64, page: u32) -> Result<Value, ReaderError> {
         if album == 0 || page == 0 {
             return Err(ReaderError::CatalogFilter);
@@ -345,12 +349,21 @@ impl ReaderClient {
         Ok(())
     }
 
-    pub fn check_in(&self) -> Result<String, ReaderError> {
+    pub fn daily_check_in_status(&self, day: u8) -> Result<bool, ReaderError> {
+        let account = self.account_id.ok_or(ReaderError::Authentication)?;
+        let options = self.read_api("daily", &[("user_id", &account.to_string())])?;
+        signed_on_day(&options, day).ok_or(ReaderError::Response)
+    }
+
+    pub fn check_in(&self, day: u8) -> Result<String, ReaderError> {
         let account = self
             .account_id
             .ok_or(ReaderError::Authentication)?
             .to_string();
         let options = self.read_api("daily", &[("user_id", &account)])?;
+        if signed_on_day(&options, day) == Some(true) {
+            return Ok("今日已签到".into());
+        }
         let task = options.get("daily_id").ok_or(ReaderError::Response)?;
         let task = task
             .as_str()
@@ -365,12 +378,18 @@ impl ReaderClient {
             Some(&[("user_id", &account), ("daily_id", &task)]),
         )?;
         let value = api_data(&read_body(response, API_RESPONSE_LIMIT)?, &time)?;
-        value
+        let message = value
             .get("msg")
             .and_then(Value::as_str)
-            .filter(|message| !message.is_empty())
-            .map(str::to_owned)
-            .ok_or(ReaderError::Response)
+            .ok_or(ReaderError::Response)?;
+        if ["Jcoin:", "EXP:", "签到成功", "簽到成功", "已经签到", "已經簽到", "今日已签到", "今日已簽到"]
+            .iter()
+            .any(|keyword| message.contains(keyword))
+        {
+            Ok(message.to_owned())
+        } else {
+            Err(ReaderError::Response)
+        }
     }
 
     fn read_api(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<Value, ReaderError> {
@@ -525,18 +544,8 @@ impl ReaderClient {
             }
             CatalogFilter::Browse { category, period } => {
                 if !matches!(period.as_str(), "a" | "t" | "w" | "m")
-                    || !matches!(
-                        category.as_str(),
-                        "0" | "doujin"
-                            | "single"
-                            | "short"
-                            | "another"
-                            | "hanman"
-                            | "meiman"
-                            | "doujin_cosplay"
-                            | "3D"
-                            | "english_site"
-                    )
+                    || category.len() > 1024
+                    || category.chars().any(char::is_control)
                 {
                     return Err(ReaderError::CatalogFilter);
                 }
@@ -556,15 +565,14 @@ impl ReaderClient {
                 )
             }
             CatalogFilter::Search { query, field } => {
-                let query = query.trim();
-                if query.is_empty() || query.chars().count() > 200 || field > 4 {
+                if query.trim().is_empty() || query.chars().count() > 200 || field > 4 {
                     return Err(ReaderError::CatalogFilter);
                 }
                 (
                     "search",
                     vec![
                         ("page", page_string),
-                        ("search_query", query.into()),
+                        ("search_query", query),
                         ("main_tag", field.to_string()),
                         ("o", order.into()),
                         ("t", "a".into()),
@@ -852,6 +860,22 @@ fn origin(input: &str) -> Result<Url, ReaderError> {
     }
     url.set_path("/");
     Ok(url)
+}
+
+fn signed_on_day(options: &Value, day: u8) -> Option<bool> {
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let weeks = options.get("record")?.as_array()?;
+    let entry = weeks.iter().filter_map(Value::as_array).flatten().find(|entry| {
+        let date = entry.get("date");
+        date.and_then(Value::as_u64)
+            .or_else(|| date?.as_str()?.parse().ok()) == Some(u64::from(day))
+    })?;
+    match entry.get("signed")? {
+        Value::Null => Some(false),
+        value => value.as_bool(),
+    }
 }
 
 fn timestamp() -> Result<String, ReaderError> {
@@ -1317,7 +1341,7 @@ mod tests {
                 (
                     "POST /daily_chk ",
                     "user_id=1&daily_id=19",
-                    r#"{"msg":"signed"}"#,
+                    r#"{"msg":"Jcoin:10 EXP:10"}"#,
                     true,
                 ),
                 (
@@ -1422,7 +1446,7 @@ mod tests {
             cookies: "AVS=app-fixture".into(),
         };
         let client = ReaderClient::with_session(&origin, &origin, None, Some(&session)).unwrap();
-        assert_eq!(client.check_in().unwrap(), "signed");
+        assert_eq!(client.check_in(7).unwrap(), "Jcoin:10 EXP:10");
         let web = client.discussion_login(&origin, "test", "fixture").unwrap();
         client
             .publish_comment(&origin, &web, 42, "fixture", None, "")

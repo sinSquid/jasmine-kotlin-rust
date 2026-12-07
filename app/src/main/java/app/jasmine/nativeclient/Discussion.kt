@@ -36,7 +36,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -191,33 +190,40 @@ internal fun Discussion(
             }
         })
     }
-    if (login) Dialog(onDismissRequest = { if (!sending) login = false }) {
-        Surface(shape = MaterialTheme.shapes.large) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("登录网页端发表评论", style = MaterialTheme.typography.titleLarge)
-                OutlinedTextField(website, { website = it }, label = { Text("网页线路 HTTPS 地址") }, singleLine = true)
-                OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true)
-                OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
-                if (postStatus.isNotEmpty()) Text(postStatus)
-                Row {
-                    TextButton(enabled = !sending, onClick = { login = false; password = "" }) { Text("取消") }
-                    Button(enabled = !sending && username.isNotBlank() && password.isNotEmpty(), onClick = {
-                        val valid = runCatching { URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null } }.getOrDefault(false)
-                        if (!valid) { postStatus = "请输入 HTTPS 网页线路"; return@Button }
-                        sending = true
-                        scope.launch {
-                            try {
-                                webSession = gateway.discussionLogin(website.trim(), username, password)
-                                login = false
-                                postStatus = "网页端已登录，可以提交评论。"
-                            } catch (canceled: CancellationException) { throw canceled }
-                            catch (_: WebsiteVerificationRequired) { postStatus = websiteVerificationMessage }
-                            catch (_: Exception) { postStatus = "网页登录失败，请检查线路或账号。" }
-                            finally { sending = false; password = "" }
-                        }
-                    }) { Text("登录网页端") }
-                }
-            }
+    if (login) {
+        val close = { login = false; password = "" }
+        JasmineDialog(
+            title = "登录网页端发表评论",
+            onDismissRequest = { if (!sending) close() },
+            scrollable = true,
+            actions = {
+                TextButton(enabled = !sending, onClick = close) { Text("取消") }
+                Button(enabled = !sending && username.isNotBlank() && password.isNotEmpty(), onClick = {
+                    val valid = runCatching {
+                        URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null }
+                    }.getOrDefault(false)
+                    if (!valid) { postStatus = "请输入 HTTPS 网页线路"; return@Button }
+                    sending = true
+                    scope.launch {
+                        try {
+                            webSession = gateway.discussionLogin(website.trim(), username, password)
+                            login = false
+                            postStatus = "网页端已登录，可以提交评论。"
+                        } catch (canceled: CancellationException) { throw canceled }
+                        catch (_: WebsiteVerificationRequired) { postStatus = websiteVerificationMessage }
+                        catch (_: Exception) { postStatus = "网页登录失败，请检查线路或账号。" }
+                        finally { sending = false; password = "" }
+                    }
+                }) { Text("登录网页端") }
+            },
+        ) {
+            OutlinedTextField(website, { website = it }, label = { Text("网页线路 HTTPS 地址") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(username, { username = it }, label = { Text("用户名") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            if (postStatus.isNotEmpty()) Text(postStatus)
         }
     }
 }

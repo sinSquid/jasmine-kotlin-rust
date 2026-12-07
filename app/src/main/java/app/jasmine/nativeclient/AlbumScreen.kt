@@ -1,6 +1,7 @@
 package app.jasmine.nativeclient
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,12 +17,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,10 +33,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.material3.FilterChip
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,6 +48,7 @@ internal fun AlbumScreen(
     gateway: ReaderGateway,
     enabled: Boolean,
     account: AccountSession?,
+    onResume: (() -> Unit)?,
     onChapter: (ChapterLink) -> Unit,
     onPostingChanged: (Boolean) -> Unit,
     onDownload: (List<ChapterLink>) -> Unit,
@@ -53,14 +56,16 @@ internal fun AlbumScreen(
     onMove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val featureText = colors.onSurface
-    val featureAccent = colors.primary
     var expanded by remember(album.id) { mutableStateOf(false) }
     var canExpand by remember(album.id) { mutableStateOf(false) }
     var comments by rememberSaveable(album.id) { mutableStateOf(false) }
     var chapterPage by rememberSaveable(album.id) { mutableStateOf(1) }
     var commentPage by rememberSaveable(album.id) { mutableStateOf(1) }
     var newestFirst by rememberSaveable(album.id) { mutableStateOf(false) }
+    var selectedIds by rememberSaveable(album.id) { mutableStateOf(longArrayOf()) }
+    val selectedIdSet = remember(selectedIds) { selectedIds.toSet() }
+    val selectedChapters = remember(album.chapters, selectedIdSet) { album.chapters.filter { it.id in selectedIdSet } }
+    val firstChapter = album.chapters.firstOrNull()
     val chapterPageSize = 30
     var commentPageSize by rememberSaveable(album.id) { mutableStateOf(10) }
     var commentPageCount by rememberSaveable(album.id) { mutableStateOf(1) }
@@ -72,38 +77,83 @@ internal fun AlbumScreen(
     val end = minOf(album.chapters.size, start + chapterPageSize)
     val chapters = if (newestFirst) album.chapters.asReversed().subList(start, end) else album.chapters.subList(start, end)
     val chapterListState = rememberLazyListState()
-    val padding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 14.dp)
+    val padding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 14.dp)
     val scope = rememberCoroutineScope()
     val overview: LazyListScope.() -> Unit = {
         item {
-            Surface(shape = RoundedCornerShape(14.dp), color = colors.surface, contentColor = featureText) {
-                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        BookCover(album.id, gateway, Modifier.width(110.dp).height(154.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(album.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                            if (album.authors.isNotEmpty()) Text(album.authors.joinToString("、"), color = colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyMedium)
-                            if (album.tags.isNotEmpty()) Text(album.tags.joinToString(" · "), color = featureAccent,
-                                style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                    BookCover(album.id, gateway, Modifier.width(104.dp).height(146.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.Top) {
+                            Text(
+                                album.title, Modifier.weight(1f),
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            )
+                            val favorite = album.favorite
+                            if (account != null && favorite != null) {
+                                IconButton(
+                                    onClick = onFavorite,
+                                    enabled = enabled,
+                                    modifier = Modifier.semantics {
+                                        contentDescription = if (favorite) "取消收藏" else "加入收藏"
+                                    },
+                                ) {
+                                    JasmineIcon(
+                                        if (favorite) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
+                                        color = when {
+                                            !enabled -> colors.onSurface.copy(alpha = 0.38f)
+                                            favorite -> colors.primary
+                                            else -> colors.onSurfaceVariant
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        if (album.authors.isNotEmpty()) Text(album.authors.joinToString("、"), color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium)
+                        if (album.tags.isNotEmpty()) Text(album.tags.joinToString(" · "), color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        if (account != null && album.favorite == true) {
+                            TextButton(enabled = enabled, onClick = onMove) { Text("移动收藏") }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = { album.chapters.firstOrNull()?.let(onChapter) },
-                            enabled = enabled && album.chapters.isNotEmpty(), modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = featureAccent, contentColor = colors.onPrimary)) {
-                            Text("开始阅读")
-                        }
-                        OutlinedButton(onClick = { onDownload(album.chapters) }, enabled = enabled && album.chapters.isNotEmpty(),
-                            modifier = Modifier.weight(1f), border = BorderStroke(1.dp, colors.outlineVariant),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = featureText)) { Text("下载本书") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { firstChapter?.let(onChapter) },
+                        enabled = enabled && firstChapter != null,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.secondaryContainer,
+                            contentColor = colors.onSecondaryContainer,
+                        ),
+                    ) {
+                        Text("从零开始")
                     }
-                    if (account != null && album.favorite != null) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            val actions = ButtonDefaults.textButtonColors(contentColor = featureAccent)
-                            TextButton(enabled = enabled, onClick = onFavorite, colors = actions) { Text(if (album.favorite) "取消收藏" else "加入收藏") }
-                            if (album.favorite) TextButton(enabled = enabled, onClick = onMove, colors = actions) { Text("移动收藏") }
-                        }
+                    Button(
+                        onClick = { onResume?.invoke() },
+                        enabled = enabled && onResume != null,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text("继续阅读")
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(
+                        onClick = { onDownload(album.chapters) },
+                        enabled = enabled && album.chapters.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("下载本书") }
+                    TextButton(
+                        onClick = { onDownload(selectedChapters) },
+                        enabled = enabled && selectedChapters.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (selectedChapters.isEmpty()) "批量下载" else "批量下载 (${selectedChapters.size})")
                     }
                 }
             }
@@ -120,9 +170,12 @@ internal fun AlbumScreen(
             }
         }
         item(key = "detail-tabs") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = !comments, enabled = !posting, onClick = { comments = false }, label = { Text("章节 ${album.chapters.size}") })
-                FilterChip(selected = comments, onClick = { comments = true }, label = { Text("评论") })
+            Column {
+                Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    JasmineTab("章节 ${album.chapters.size}", !comments, onClick = { comments = false }, enabled = !posting)
+                    JasmineTab("评论", comments, onClick = { comments = true })
+                }
+                HorizontalDivider(color = colors.outlineVariant)
             }
         }
     }
@@ -142,7 +195,7 @@ internal fun AlbumScreen(
             state = chapterListState,
             modifier = Modifier.weight(1f),
             contentPadding = padding,
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             overview()
             item {
@@ -161,15 +214,36 @@ internal fun AlbumScreen(
                 }
             }
             items(chapters) { chapter ->
-                Surface(shape = RoundedCornerShape(10.dp), color = colors.surface) {
+                Column {
                     ListItem(
                         modifier = Modifier.clickable(enabled = enabled) { onChapter(chapter) },
-                        colors = ListItemDefaults.colors(containerColor = colors.surface),
-                        headlineContent = { Text(chapter.title) },
+                        colors = ListItemDefaults.colors(containerColor = colors.background),
+                        headlineContent = { Text(chapter.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        leadingContent = {
+                            Checkbox(
+                                checked = chapter.id in selectedIdSet,
+                                enabled = enabled,
+                                onCheckedChange = { checked ->
+                                    selectedIds = if (checked) selectedIds + chapter.id
+                                        else selectedIds.filterNot { it == chapter.id }.toLongArray()
+                                },
+                                modifier = Modifier.semantics { contentDescription = "选择 ${chapter.title}" },
+                            )
+                        },
                         trailingContent = {
-                            TextButton(enabled = enabled, onClick = { onDownload(listOf(chapter)) }) { Text("下载章节") }
+                            IconButton(
+                                enabled = enabled,
+                                onClick = { onDownload(listOf(chapter)) },
+                                modifier = Modifier.semantics { contentDescription = "下载章节" },
+                            ) {
+                                JasmineIcon(
+                                    JasmineGlyph.Download,
+                                    color = if (enabled) colors.primary else colors.onSurface.copy(alpha = 0.38f),
+                                )
+                            }
                         },
                     )
+                    HorizontalDivider(color = colors.outlineVariant)
                 }
             }
         }
