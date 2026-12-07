@@ -125,7 +125,6 @@ class MainActivity : ComponentActivity() {
         val readerCache = ReaderCache(cacheDir.resolve("reader"))
         val progress = ReadingProgress(this)
         val offlineStore = OfflineStore(this)
-        val transfer = OfflineTransfer(this, offlineStore)
         val fixtureApi = if (BuildConfig.DEBUG) intent.getStringExtra("jasmine_fixture_api") else null
         val fixtureImages = if (BuildConfig.DEBUG) intent.getStringExtra("jasmine_fixture_images") else null
 
@@ -185,7 +184,7 @@ class MainActivity : ComponentActivity() {
                         val reader = remember(saved, account) { gateway(saved, account) }
                         val downloads = remember(saved) { OfflineDownloads(this, offlineStore, saved, fixtureApi, fixtureImages) }
                         key(reader) {
-                            ReaderScreen(reader, progress, offlineStore, downloads, transfer, display, volume,
+                            ReaderScreen(reader, progress, offlineStore, downloads, display, volume,
                                 setVolumeReads = { volumeReads = it }, onReadingChanged = { readerVisible = it },
                                 modifier = Modifier.padding(insets), account = account, preferences = preferences, lifecycle = lifecycle,
                                 settingsDialogOpen = showNetwork || showAccount || showDisplay,
@@ -246,7 +245,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offlineStore: OfflineStore, downloads: OfflineDownloads,
-    transfer: OfflineTransfer, display: DisplaySettings, volume: SharedFlow<Int>, setVolumeReads: (Boolean) -> Unit,
+    display: DisplaySettings, volume: SharedFlow<Int>, setVolumeReads: (Boolean) -> Unit,
     onReadingChanged: (Boolean) -> Unit, modifier: Modifier, account: AccountSession?, preferences: PrivatePreferences,
     lifecycle: Lifecycle, settingsDialogOpen: Boolean, onNetworkSettings: () -> Unit,
     onAccount: () -> Unit, onDisplaySettings: () -> Unit) {
@@ -451,7 +450,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         if (showFavorites) {
                             CatalogScreen(favorites, gateway, canOpen = !busy, onOpen = ::openWork)
                         } else {
-                            OfflineShelf(offlineStore, account?.uid ?: 0L, busy, transfer, gateway, open = { entry ->
+                            OfflineShelf(offlineStore, account?.uid ?: 0L, busy, open = { entry ->
                                 load {
                                     val local = withContext(Dispatchers.IO) { offlineStore.open(entry) }
                                     val saved = progress.recent(account?.uid)
@@ -459,7 +458,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     chapterOpenedAt = SystemClock.elapsedRealtime()
                                     offline = entry to local
                                 }
-                            }, retry = { key -> submitDownload { downloads.retry(key) } })
+                            }, retry = { key -> submitDownload { downloads.retry(key) } }, delete = downloads::delete)
                         }
                     }
                     overview && tab == MainTab.History -> {

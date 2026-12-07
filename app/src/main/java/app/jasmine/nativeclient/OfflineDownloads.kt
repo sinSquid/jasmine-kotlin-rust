@@ -19,6 +19,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -30,12 +32,15 @@ internal data class DownloadKey(val account: Long, val album: Long, val chapter:
     val workName get() = "chapter-download-$account-$album-$chapter"
 }
 
+// Share the lock with Workers so deletion waits for any in-flight file write.
+private val chapterLocks = Array(32) { Mutex() }
+private fun chapterLock(key: DownloadKey) = chapterLocks[(key.hashCode() and Int.MAX_VALUE) % chapterLocks.size]
+
 internal data class DownloadEntry(
     val key: DownloadKey,
     val albumTitle: String,
     val chapterTitle: String,
     val total: Int,
-    val done: Int,
     val state: String,
 )
 
@@ -93,15 +98,14 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     }
 
     fun list(account: Long): List<DownloadEntry> = readableDatabase.rawQuery(
-        """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state,
-            (SELECT count(*) FROM download_pages p WHERE p.account=d.account AND p.album=d.album AND p.chapter=d.chapter)
+        """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state
             FROM downloads d WHERE d.account=? ORDER BY d.album_title, d.album, d.chapter""",
         arrayOf(account.toString()),
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) {
                 add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
-                    cursor.getString(3), cursor.getInt(4), cursor.getInt(6), cursor.getString(5)))
+                    cursor.getString(3), cursor.getInt(4), cursor.getString(5)))
             }
         }
     }
@@ -172,6 +176,29 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         return OfflineChapter(entry.chapterTitle, files)
     }
 
+    fun delete(key: DownloadKey, root: File) {
+        val album = root.resolve(key.account.toString()).resolve(key.album.toString()).canonicalFile
+        check(album.toPath().startsWith(root.canonicalFile.toPath()))
+        val chapter = album.resolve(key.chapter.toString())
+        if (chapter.exists()) check(chapter.deleteRecursively())
+        for (location in pages(key).values) {
+            val file = location.file.canonicalFile
+            if (file.toPath().startsWith(album.toPath()) && file.isFile) check(file.delete())
+        }
+        if (album.list()?.isEmpty() == true) album.delete()
+
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("download_pages", match, key.arguments())
+            db.delete("downloads", match, key.arguments())
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        changed()
+    }
+
     fun state(key: DownloadKey, state: String) = update(key, ContentValues().apply { put("state", state) })
 
     private fun update(key: DownloadKey, values: ContentValues) {
@@ -200,16 +227,30 @@ internal class OfflineDownloads(
     private val fixtureImages: String?,
 ) {
     private val workManager = WorkManager.getInstance(context)
+    private val offlineRoot = context.filesDir.resolve("offline-images")
 
     suspend fun enqueue(account: Long?, album: Album, chapters: List<ChapterLink>) = withContext(Dispatchers.IO) {
         for (chapter in chapters) {
             val key = DownloadKey(account ?: 0L, album.id, chapter.id)
-            store.enqueue(key, album.title, chapter.title)
-            schedule(key)
+            chapterLock(key).withLock {
+                store.enqueue(key, album.title, chapter.title)
+                schedule(key)
+            }
         }
     }
 
-    suspend fun retry(key: DownloadKey) = withContext(Dispatchers.IO) { schedule(key) }
+    suspend fun retry(key: DownloadKey) = withContext(Dispatchers.IO) {
+        chapterLock(key).withLock { schedule(key) }
+    }
+
+    suspend fun delete(keys: List<DownloadKey>) = withContext(Dispatchers.IO) {
+        for (key in keys) {
+            workManager.cancelUniqueWork(key.workName).result.get()
+            chapterLock(key).withLock {
+                store.delete(key, offlineRoot)
+            }
+        }
+    }
 
     private fun schedule(key: DownloadKey) {
         val requeued = store.requeue(key)
@@ -275,42 +316,45 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             val chapterId = inputData.getLong("chapter", 0)
             if (account < 0 || album <= 0 || chapterId <= 0) return@withContext Result.failure()
             val key = DownloadKey(account, album, chapterId)
-            OfflineStore(applicationContext).use { store ->
-                if (!store.isPending(key)) return@withContext Result.success()
-                try {
-                    val preferences = PrivatePreferences(applicationContext)
-                    val settings = NetworkSettings.decode(preferences.load(NetworkSettings.key))
-                    val session = AccountSession.decode(preferences.load(AccountSession.key)).takeIf { account != 0L }
-                    if ((session?.uid ?: 0L) != account ||
-                        settings.origin(NetworkRoute.Api) != NetworkSettings.apiOrigin(inputData.getString("api"))
-                    ) {
-                        store.state(key, "account")
-                        return@withContext Result.success()
+            chapterLock(key).withLock {
+                OfflineStore(applicationContext).use { store ->
+                    if (!store.isPending(key)) return@withLock Result.success()
+                    try {
+                        val preferences = PrivatePreferences(applicationContext)
+                        val settings = NetworkSettings.decode(preferences.load(NetworkSettings.key))
+                        val session = AccountSession.decode(preferences.load(AccountSession.key)).takeIf { account != 0L }
+                        if ((session?.uid ?: 0L) != account ||
+                            settings.origin(NetworkRoute.Api) != NetworkSettings.apiOrigin(inputData.getString("api"))
+                        ) {
+                            store.state(key, "account")
+                            return@withLock Result.success()
+                        }
+                        val gateway = ReaderGateway(
+                            ReaderCache(applicationContext.cacheDir.resolve("reader")),
+                            (if (BuildConfig.DEBUG) inputData.getString("fixtureApi") else null) ?: settings.api.ifEmpty { null },
+                            (if (BuildConfig.DEBUG) inputData.getString("fixtureImages") else null) ?: settings.images.ifEmpty { null },
+                            settings.proxy.ifEmpty { null }, session,
+                        )
+                        val root = applicationContext.filesDir.resolve("offline-images").resolve(account.toString())
+                        store.state(key, "running")
+                        val chapter = store.manifest(key) ?: gateway.chapter(key.album, key.chapter)
+                            .also { store.saveManifest(key, it) }
+                        val existing = store.pages(key)
+                        for (index in 0 until chapter.pageCount) {
+                            coroutineContext.ensureActive()
+                            if (existing[index]?.file?.isFile == true) continue
+                            val page = gateway.downloadPage(chapter, index, root)
+                            coroutineContext.ensureActive()
+                            store.savePage(key, index, page)
+                        }
+                        store.state(key, "ready")
+                    } catch (canceled: CancellationException) {
+                        throw canceled
+                    } catch (_: Exception) {
+                        store.state(key, "failed")
                     }
-                    val gateway = ReaderGateway(
-                        ReaderCache(applicationContext.cacheDir.resolve("reader")),
-                        (if (BuildConfig.DEBUG) inputData.getString("fixtureApi") else null) ?: settings.api.ifEmpty { null },
-                        (if (BuildConfig.DEBUG) inputData.getString("fixtureImages") else null) ?: settings.images.ifEmpty { null },
-                        settings.proxy.ifEmpty { null }, session,
-                    )
-                    val root = applicationContext.filesDir.resolve("offline-images").resolve(account.toString())
-                    store.state(key, "running")
-                    val chapter = store.manifest(key) ?: gateway.chapter(key.album, key.chapter)
-                        .also { store.saveManifest(key, it) }
-                    val existing = store.pages(key)
-                    for (index in 0 until chapter.pageCount) {
-                        coroutineContext.ensureActive()
-                        if (existing[index]?.file?.isFile == true) continue
-                        val page = gateway.downloadPage(chapter, index, root)
-                        store.savePage(key, index, page)
-                    }
-                    store.state(key, "ready")
-                } catch (canceled: CancellationException) {
-                    throw canceled
-                } catch (_: Exception) {
-                    store.state(key, "failed")
+                    Result.success()
                 }
-                Result.success()
             }
         }
     }

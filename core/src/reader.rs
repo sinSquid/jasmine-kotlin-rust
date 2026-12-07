@@ -515,6 +515,7 @@ impl ReaderClient {
         page: u32,
         order: &str,
     ) -> Result<CatalogPage, ReaderError> {
+        let favorites = matches!(&filter, CatalogFilter::Favorites { .. });
         if page == 0 || !matches!(order, "mr" | "mv" | "mp" | "tf") {
             return Err(ReaderError::CatalogFilter);
         }
@@ -587,6 +588,9 @@ impl ReaderClient {
             .collect();
         let (response, time) = self.api_get(endpoint, &parameters, false)?;
         let payload = api_data(&read_body(response, API_RESPONSE_LIMIT)?, &time)?;
+        if favorites {
+            return parse_favorites(payload);
+        }
         let result: ApiCatalog =
             serde_json::from_value(payload).map_err(|_| ReaderError::Response)?;
         if let Some(redirect) = result.redirect_aid {
@@ -1061,6 +1065,53 @@ struct ApiCatalogItem {
     id: Number,
     name: String,
     author: Option<String>,
+}
+
+fn parse_favorites(payload: Value) -> Result<CatalogPage, ReaderError> {
+    fn collection(value: Option<&Value>) -> Result<Vec<&Value>, ReaderError> {
+        match value {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => Ok(items.iter().collect()),
+            Some(Value::Object(items)) if items.keys().all(|key| key.parse::<u64>().is_ok()) => {
+                let mut ordered: Vec<_> = items.iter().collect();
+                ordered.sort_by_key(|(key, _)| key.parse::<u64>().unwrap_or_default());
+                Ok(ordered.into_iter().map(|(_, item)| item).collect())
+            }
+            _ => Err(ReaderError::Response),
+        }
+    }
+    fn number(value: &Value) -> Option<u64> {
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    }
+
+    let list = payload
+        .get("list")
+        .or_else(|| payload.get("content"))
+        .ok_or(ReaderError::Response)?;
+    let rows = collection(Some(list))?;
+    let items: Vec<_> = rows.iter().filter_map(|item| {
+        let id = number(item.get("id")?).filter(|id| *id > 0)?;
+        let title = item.get("name")?.as_str()?.to_owned();
+        let author = match item.get("author") {
+            Some(Value::String(name)) => name.clone(),
+            Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、"),
+            _ => String::new(),
+        };
+        Some(CatalogItem { id, title, author })
+    }).collect();
+    if !rows.is_empty() && items.is_empty() {
+        return Err(ReaderError::Response);
+    }
+    let folders = collection(payload.get("folder_list"))?.into_iter().filter_map(|folder| {
+        let id = number(folder.get("FID").or_else(|| folder.get("0"))?)?;
+        let name = folder.get("name").or_else(|| folder.get("2"))?.as_str()?.to_owned();
+        Some(FavoriteFolder { id, name })
+    }).collect();
+    Ok(CatalogPage {
+        items,
+        total: payload.get("total").and_then(number),
+        folders,
+    })
 }
 
 #[derive(Deserialize)]
