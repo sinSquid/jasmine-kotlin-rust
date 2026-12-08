@@ -61,10 +61,13 @@ internal fun AccountDialog(
     onClose: () -> Unit,
     login: suspend (String, String) -> Unit,
     logout: suspend () -> Unit,
+    reauthenticate: Boolean = false,
 ) {
-    var username by remember { mutableStateOf("") }
+    var username by remember(session, reauthenticate) {
+        mutableStateOf(if (reauthenticate) session?.username.orEmpty() else "")
+    }
     var password by remember { mutableStateOf("") }
-    var switching by remember { mutableStateOf(session == null) }
+    var switching by remember(session, reauthenticate) { mutableStateOf(session == null || reauthenticate) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -96,6 +99,7 @@ internal fun AccountDialog(
 
     val title = when {
         !switching -> "JM 账号"
+        reauthenticate -> "重新登录 JM 账号"
         session == null -> "登录 JM 账号"
         else -> "切换账号"
     }

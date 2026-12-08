@@ -19,6 +19,7 @@ internal data class Chapter(val title: String, val pageCount: Int, val payload: 
 internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap)
 internal data class PageLocation(val file: File, val width: Int, val height: Int)
 internal class WebsiteVerificationRequired : IOException()
+internal class FavoriteLoginRequired : IOException()
 
 internal class ReaderCache(private val directory: File) {
     private val access = ReentrantReadWriteLock(true)
@@ -210,6 +211,7 @@ internal class ReaderGateway(
         if (parsed.has("error")) {
             val error = parsed.getString("error")
             if (error == "website_verification_required") throw WebsiteVerificationRequired()
+            if (error == "favorite_login_required") throw FavoriteLoginRequired()
             throw IOException(error)
         }
         return parsed.getJSONObject("data")

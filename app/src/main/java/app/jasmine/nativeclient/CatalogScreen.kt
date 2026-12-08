@@ -100,6 +100,8 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         private set
     var failed by mutableStateOf(false)
         private set
+    var loginRequired by mutableStateOf(false)
+        private set
     var hasMore by mutableStateOf(true)
         private set
     private var page = 1
@@ -160,6 +162,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         val requestedPage = page
         loading = true
         failed = false
+        loginRequired = false
         job = scope.launch {
             try {
                 val result = gateway.catalog(request, requestedPage)
@@ -175,6 +178,11 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 if (requestedPage == 1 && request is CatalogQuery.Search) onSearch(request)
             } catch (canceled: CancellationException) {
                 throw canceled
+            } catch (_: FavoriteLoginRequired) {
+                if (generation == requestGeneration) {
+                    loginRequired = true
+                    failed = true
+                }
             } catch (_: Exception) {
                 if (generation == requestGeneration) failed = true
             } finally {
@@ -189,7 +197,7 @@ private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周
 
 @Composable
 internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen: Boolean,
-    onSearch: (() -> Unit)? = null, onOpen: (Long) -> Unit) {
+    onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, onOpen: (Long) -> Unit) {
     var showWeek by remember { mutableStateOf(state.query is CatalogQuery.Weekly) }
     var weekOptions by remember { mutableStateOf<JSONObject?>(null) }
     var weeklyError by remember { mutableStateOf(false) }
@@ -337,6 +345,12 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                     Box(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(12.dp), contentAlignment = Alignment.Center) {
                         when {
                             state.loading -> CircularProgressIndicator()
+                            state.loginRequired && onReauthenticate != null -> {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("收藏需要重新登录", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    TextButton(onClick = onReauthenticate) { Text("重新登录") }
+                                }
+                            }
                             state.failed -> TextButton(onClick = state::fetch) { Text("列表加载失败，重试") }
                             state.items.isEmpty() -> Text("暂无结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             else -> TextButton(onClick = state::fetch) { Text("加载下一页") }

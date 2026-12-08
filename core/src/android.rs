@@ -1,6 +1,6 @@
 use crate::reader::{
     AccountSession, CatalogFilter, Chapter, DEFAULT_API, DEFAULT_IMAGES, DiscussionSession,
-    FolderMutation, ReaderClient, RouteKind,
+    FolderMutation, ReaderClient, ReaderError, RouteKind,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JString};
@@ -208,11 +208,21 @@ fn dispatch(input: &str) -> Result<Value, String> {
             filter,
             page,
             order,
-        } => serde_json::to_value(
-            client
-                .catalog(filter, page, &order)
-                .map_err(|error| error.to_string())?,
-        ),
+        } => {
+            let favorites = matches!(&filter, CatalogFilter::Favorites { .. });
+            serde_json::to_value(client.catalog(filter, page, &order).map_err(|error| {
+                if favorites
+                    && matches!(
+                        error,
+                        ReaderError::Authentication | ReaderError::Http(401) | ReaderError::Service(401)
+                    )
+                {
+                    "favorite_login_required".to_owned()
+                } else {
+                    error.to_string()
+                }
+            })?)
+        }
         Operation::Album { id } => {
             serde_json::to_value(client.album(id).map_err(|error| error.to_string())?)
         }

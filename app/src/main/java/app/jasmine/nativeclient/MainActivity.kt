@@ -140,6 +140,8 @@ class MainActivity : ComponentActivity() {
             var account by remember { mutableStateOf<AccountSession?>(null) }
             var showNetwork by remember { mutableStateOf(false) }
             var showAccount by remember { mutableStateOf(false) }
+            var reauthenticateFavorites by remember { mutableStateOf(false) }
+            var reopenFavorites by remember { mutableStateOf(false) }
             var display by remember { mutableStateOf(DisplaySettings()) }
             var showDisplay by remember { mutableStateOf(false) }
             var readerVisible by remember { mutableStateOf(false) }
@@ -188,7 +190,12 @@ class MainActivity : ComponentActivity() {
                                 setVolumeReads = { volumeReads = it }, onReadingChanged = { readerVisible = it },
                                 modifier = Modifier.padding(insets), account = account, preferences = preferences, lifecycle = lifecycle,
                                 settingsDialogOpen = showNetwork || showAccount || showDisplay,
-                                onNetworkSettings = { showNetwork = true }, onAccount = { showAccount = true }, onDisplaySettings = { showDisplay = true })
+                                onNetworkSettings = { showNetwork = true },
+                                onAccount = { reauthenticateFavorites = false; showAccount = true },
+                                onReauthenticateFavorites = { reauthenticateFavorites = true; showAccount = true },
+                                reopenFavorites = reopenFavorites,
+                                onFavoritesReopened = { reopenFavorites = false },
+                                onDisplaySettings = { showDisplay = true })
                         }
                         if (showDisplay) DisplaySettingsDialog(display, { showDisplay = false }) {
                             preferences.save(DisplaySettings.key, it.encode())
@@ -217,13 +224,14 @@ class MainActivity : ComponentActivity() {
                         if (showAccount) AccountDialog(account, { showAccount = false }, login = { username, password ->
                             val session = reader.login(username, password)
                             preferences.save(AccountSession.key, session.encode())
+                            reopenFavorites = reauthenticateFavorites
                             account = session
                             showAccount = false
                         }, logout = {
                             preferences.save(AccountSession.key, null)
                             account = null
                             showAccount = false
-                        })
+                        }, reauthenticate = reauthenticateFavorites)
                     }
                 }
             }
@@ -248,7 +256,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     display: DisplaySettings, volume: SharedFlow<Int>, setVolumeReads: (Boolean) -> Unit,
     onReadingChanged: (Boolean) -> Unit, modifier: Modifier, account: AccountSession?, preferences: PrivatePreferences,
     lifecycle: Lifecycle, settingsDialogOpen: Boolean, onNetworkSettings: () -> Unit,
-    onAccount: () -> Unit, onDisplaySettings: () -> Unit) {
+    onAccount: () -> Unit, onReauthenticateFavorites: () -> Unit, reopenFavorites: Boolean,
+    onFavoritesReopened: () -> Unit, onDisplaySettings: () -> Unit) {
     var album by remember { mutableStateOf<Album?>(null) }
     var chapter by remember { mutableStateOf<Chapter?>(null) }
     var chapterId by remember { mutableLongStateOf(0) }
@@ -260,9 +269,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var busy by remember { mutableStateOf(false) }
     var showBusy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
-    var tab by remember { mutableStateOf(MainTab.Discover) }
+    var tab by remember { mutableStateOf(if (reopenFavorites) MainTab.Library else MainTab.Discover) }
     val checkIn = rememberDailyCheckIn(gateway, account, preferences, lifecycle, tab == MainTab.Settings)
-    var showFavorites by remember { mutableStateOf(false) }
+    var showFavorites by remember { mutableStateOf(reopenFavorites) }
     var offline by remember { mutableStateOf<Pair<DownloadEntry, OfflineChapter>?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var moveFolders by remember { mutableStateOf<Pair<Long, List<Pair<Long, String>>>?>(null) }
@@ -280,6 +289,12 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         CatalogState(gateway, scope) { search -> progress.searched(account?.uid, search) }
     }
     val favorites = remember(gateway, scope) { CatalogState(gateway, scope, CatalogQuery.Favorites()) {} }
+    LaunchedEffect(favorites) {
+        if (showFavorites) {
+            favorites.fetch()
+            onFavoritesReopened()
+        }
+    }
     LaunchedEffect(catalog) { catalog.fetch() }
     LaunchedEffect(catalog, tab) {
         if (tab == MainTab.Discover) catalog.refreshDirectory()
@@ -448,7 +463,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         }
                         HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
                         if (showFavorites) {
-                            CatalogScreen(favorites, gateway, canOpen = !busy, onOpen = ::openWork)
+                            CatalogScreen(favorites, gateway, canOpen = !busy, onOpen = ::openWork,
+                                onReauthenticate = onReauthenticateFavorites)
                         } else {
                             OfflineShelf(offlineStore, account?.uid ?: 0L, busy, open = { entry ->
                                 load {
