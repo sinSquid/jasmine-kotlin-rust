@@ -3,12 +3,17 @@ package app.jasmine.nativeclient
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.aspectRatio
@@ -20,8 +25,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -29,19 +35,22 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,7 +61,14 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -62,6 +78,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
@@ -120,6 +140,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     var directoryLoading by mutableStateOf(false)
         private set
     val gridState = LazyGridState()
+    val folderListState = LazyListState()
     private val loadedItems = mutableStateListOf<CatalogItem>()
     private val loadedIds = mutableSetOf<Long>()
     val items: List<CatalogItem> get() = loadedItems
@@ -172,9 +193,29 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         }
     }
 
-    suspend fun manageFolder(operation: String, folder: Long?, name: String?) {
+    suspend fun manageFolder(operation: String, folder: Long?, name: String?): Long? {
         gateway.manageFolder(operation, folder, name)
-        submit(CatalogQuery.Favorites())
+        val current = query as CatalogQuery.Favorites
+        when (operation) {
+            "delete" -> {
+                folders = folders.filterNot { it.first == folder }
+                if (current.folder == folder) submit(current.copy(folder = 0L))
+            }
+            "rename" -> if (name != null) folders = folders.map { if (it.first == folder) it.first to name else it }
+            "add" -> {
+                val previous = folders.map { it.first }.toSet()
+                val refreshed = try {
+                    gateway.catalog(current.copy(folder = 0L), 1).folders
+                } catch (canceled: CancellationException) {
+                    throw canceled
+                } catch (_: Exception) {
+                    return null
+                }
+                folders = refreshed
+                return refreshed.firstOrNull { it.first > 0 && it.first !in previous && it.second == name }?.first
+            }
+        }
+        return null
     }
 
     fun submit(filter: CatalogQuery) {
@@ -240,7 +281,8 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 if (generation != requestGeneration) return@launch
                 val newItems = result.items.filter { loadedIds.add(it.id) }
                 loadedItems.addAll(newItems)
-                if (request is CatalogQuery.Favorites && requestedPage == 1) folders = result.folders
+                if (request is CatalogQuery.Favorites && requestedPage == 1 &&
+                    (request.folder == 0L || result.folders.isNotEmpty())) folders = result.folders
                 received += result.items.size
                 val hasNewItems = newItems.isNotEmpty() || request is CatalogQuery.Favorites
                 hasMore = result.items.isNotEmpty() && hasNewItems &&
@@ -275,26 +317,23 @@ private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周
 @Composable
 internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen: Boolean,
     onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp,
+    openingAlbum: Long? = null,
     onOpen: (Long, () -> Unit) -> Unit) {
     val weeklyControls = if (onSearch != null) state.weekly else null
     var filterMenu by remember(state) { mutableStateOf<JasmineGlyph?>(null) }
-    var manageFolders by remember { mutableStateOf(false) }
-    if (manageFolders) FavoriteFolderManager(state.folders, { manageFolders = false }, state::manageFolder)
     val search = state.query as? CatalogQuery.Search
     val browse = state.browseQuery
     val favorites = state.query as? CatalogQuery.Favorites
-    val weeklyVisibility = remember(state) { MutableTransitionState(false) }
-    weeklyVisibility.targetState = weeklyControls?.isOpen == true
-    val showWeekly = !weeklyVisibility.isIdle || weeklyVisibility.currentState
-    if (weeklyControls != null && showWeekly) {
-        DiscoverWeeklyPanel(weeklyControls, weeklyVisibility, gateway, canOpen, onOpen)
+    if (weeklyControls != null) {
+        DiscoverWeeklyPanel(weeklyControls, gateway, canOpen, onOpen)
     }
 
-    val blurBackdrop = canBlurBackdrop && (showWeekly || filterMenu != null)
-    Column(if (blurBackdrop) Modifier.blur(12.dp) else Modifier) {
+    val blurBackdrop = canBlurBackdrop && filterMenu != null
+    val layout = if (blurBackdrop) Modifier.blur(12.dp) else Modifier
+    val controls: @Composable () -> Unit = {
         if (favorites == null && onSearch != null) {
             val categoryScroll = rememberScrollState()
-            val background = MaterialTheme.colorScheme.background
+            val background = MaterialTheme.colorScheme.surface
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 52.dp)
                     .padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
@@ -367,15 +406,14 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
 
         if (favorites != null) {
             val options = (listOf(0L to "全部收藏") + state.folders).distinctBy { it.first }
-            Row(Modifier.padding(horizontal = 12.dp)) {
-                CatalogMenu(options, favorites.folder) { state.submit(favorites.copy(folder = it)) }
-                TextButton(onClick = { manageFolders = true }) { Text("管理收藏夹") }
+            FavoriteFolderTabs(options, favorites.folder, state.folderListState, canOpen) {
+                state.submit(favorites.copy(folder = it))
             }
         } else if (search != null) {
             TextButton(onClick = { state.submit(browse) }) { Text("清除搜索 · ${search.query}") }
         } else {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = jasmineGutter - 6.dp),
+                Modifier.fillMaxWidth().height(40.dp).padding(horizontal = jasmineGutter - 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 DiscoverFilterMenu(
@@ -398,13 +436,89 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                 }
             }
         }
+    }
+    if (onSearch != null && favorites == null) {
+        val colors = MaterialTheme.colorScheme
+        val dark = colors.surface.luminance() < 0.5f
+        var headerHeight by remember { mutableIntStateOf(0) }
+        val topPadding = with(LocalDensity.current) { headerHeight.toDp() }
+        val capture = if (state.gridState.canScrollBackward) discoverHeaderBackdrop(headerHeight) else Modifier
+        Box(layout.fillMaxSize()) {
+            CatalogGrid(
+                state, gateway, canOpen, columns = GridCells.Fixed(4), autoLoad = true,
+                modifier = Modifier.fillMaxSize().then(capture), onReauthenticate = onReauthenticate,
+                topPadding = topPadding, bottomPadding = bottomPadding, onOpen = onOpen,
+            )
+            val tint = if (canBlurBackdrop) colors.surface.copy(alpha = if (dark) 0.80f else 0.76f) else colors.surface
+            Surface(
+                modifier = Modifier.fillMaxWidth().onSizeChanged { headerHeight = it.height },
+                color = tint,
+            ) {
+                Column {
+                    controls()
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
+                }
+            }
+        }
+    } else {
+        Column(layout) {
+            controls()
+            CatalogGrid(
+                state, gateway, canOpen, columns = GridCells.Fixed(4), autoLoad = false,
+                modifier = Modifier.weight(1f), onReauthenticate = onReauthenticate,
+                bottomPadding = bottomPadding, openingAlbum = openingAlbum, onOpen = onOpen,
+            )
+        }
+    }
+}
 
-        CatalogGrid(
-            state, gateway, canOpen,
-            columns = if (onSearch != null) GridCells.Fixed(4) else GridCells.Adaptive(128.dp),
-            autoLoad = onSearch != null, modifier = Modifier.weight(1f),
-            onReauthenticate = onReauthenticate, bottomPadding = bottomPadding, onOpen = onOpen,
-        )
+@Composable
+private fun FavoriteFolderTabs(options: List<Pair<Long, String>>, selected: Long, listState: LazyListState,
+    enabled: Boolean, onSelect: (Long) -> Unit,
+) {
+    LaunchedEffect(selected, options) {
+        val index = options.indexOfFirst { it.first == selected }
+        if (index >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.index == index }) listState.scrollToItem(index)
+    }
+    LazyRow(state = listState, modifier = Modifier.fillMaxWidth().selectableGroup(),
+        contentPadding = PaddingValues(horizontal = jasmineGutter), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        itemsIndexed(options, key = { _, item -> item.first }) { _, (id, label) ->
+            val active = id == selected
+            Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp, max = 190.dp)
+                .selectable(active, interactionSource = null, indication = null, enabled = enabled, role = Role.Tab) {
+                    if (!active) onSelect(id)
+                }.padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
+                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+            }
+        }
+    }
+}
+
+@Composable
+private fun discoverHeaderBackdrop(headerHeight: Int): Modifier {
+    if (!canBlurBackdrop || headerHeight <= 0) return Modifier
+    val content = rememberGraphicsLayer()
+    val backdrop = rememberGraphicsLayer()
+    val background = MaterialTheme.colorScheme.background
+    return Modifier.drawWithCache {
+        val clipBottom = headerHeight.toFloat().coerceAtMost(size.height)
+        val sampleSize = IntSize(size.width.toInt(), minOf(size.height.toInt(), headerHeight + 36.dp.roundToPx()))
+        val radius = 18.dp.toPx()
+        backdrop.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
+        onDrawWithContent {
+            if (sampleSize.width <= 0 || sampleSize.height <= 0) {
+                drawContent()
+            } else {
+                content.record {
+                    drawRect(background)
+                    this@onDrawWithContent.drawContent()
+                }
+                drawLayer(content)
+                backdrop.record(size = sampleSize) { drawLayer(content) }
+                clipRect(bottom = clipBottom) { drawLayer(backdrop) }
+            }
+        }
     }
 }
 
@@ -412,14 +526,29 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
 internal fun CatalogGrid(
     state: CatalogState, gateway: ReaderGateway, canOpen: Boolean, columns: GridCells,
     autoLoad: Boolean, modifier: Modifier = Modifier, horizontalPadding: Dp = jasmineGutter,
-    onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp, onOpen: (Long, () -> Unit) -> Unit,
+    onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp, topPadding: Dp = 0.dp,
+    openingAlbum: Long? = null,
+    onOpen: (Long, () -> Unit) -> Unit,
 ) {
     val empty = state.items.isEmpty()
     val weekly = state.query is CatalogQuery.Weekly
+    val discover = autoLoad && !weekly
     val listingAlpha = animateFloatAsState(if (empty) 0f else 1f, tween(150), label = "Catalog reveal")
     if (empty) {
-        Box(modifier.fillMaxWidth().fillMaxHeight().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
-            CatalogLoadStatus(state, onReauthenticate)
+        if (discover && !state.failed && (state.loading || state.hasMore)) {
+            if (loadingHasWaited(120)) {
+                DiscoverGridSkeleton(modifier, horizontalPadding, topPadding, bottomPadding)
+            } else {
+                Box(modifier.fillMaxSize())
+            }
+            return
+        }
+        Box(modifier.fillMaxWidth().fillMaxHeight().padding(top = topPadding, bottom = bottomPadding), contentAlignment = Alignment.Center) {
+            if (discover && state.failed && !state.loginRequired) {
+                JasmineRetryIcon("列表加载失败，点击重试") { state.fetch() }
+            } else {
+                CatalogLoadStatus(state, onReauthenticate)
+            }
         }
         return
     }
@@ -456,22 +585,27 @@ internal fun CatalogGrid(
         columns = columns,
         state = state.gridState,
         modifier = if (autoLoad) gridModifier.nestedScroll(pagingScroll) else gridModifier,
-        contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding, top = 4.dp, bottom = 18.dp + bottomPadding),
+        contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding, top = topPadding + 4.dp, bottom = 18.dp + bottomPadding),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(state.items, key = CatalogItem::id, contentType = { "cover" }) { item ->
-            Card(onClick = {
-                onOpen(item.id) {
-                    val visibleCovers = mutableMapOf<Long, Bitmap>()
-                    for (visible in state.gridState.layoutInfo.visibleItemsInfo) {
-                        val id = visible.key as? Long ?: continue
-                        boundCovers[id]?.let { visibleCovers[id] = it }
+            Card(
+                modifier = Modifier.clickable(
+                    interactionSource = null, indication = null, enabled = canOpen, role = Role.Button,
+                ) {
+                    onOpen(item.id) {
+                        val visibleCovers = mutableMapOf<Long, Bitmap>()
+                        for (visible in state.gridState.layoutInfo.visibleItemsInfo) {
+                            val id = visible.key as? Long ?: continue
+                            boundCovers[id]?.let { visibleCovers[id] = it }
+                        }
+                        gateway.retainCovers(state, visibleCovers)
                     }
-                    gateway.retainCovers(state, visibleCovers)
-                }
-            }, enabled = canOpen, shape = RoundedCornerShape(9.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background)) {
+                },
+                shape = RoundedCornerShape(9.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background),
+            ) {
                 BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
                     val onImage: (Bitmap?) -> Unit = remember(state, state.query, item.id) {
                         { bitmap ->
@@ -484,6 +618,12 @@ internal fun CatalogGrid(
                         size = IntSize(constraints.maxWidth, constraints.maxHeight),
                         returnedImage = returned?.images?.get(item.id), onImage = onImage,
                     )
+                    if (openingAlbum == item.id && loadingHasWaited(150)) {
+                        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center) {
+                            JasmineLoadingArc("正在打开${item.title}", 16.dp, delayMillis = 0)
+                        }
+                    }
                 }
                 Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -498,7 +638,40 @@ internal fun CatalogGrid(
         if (state.loading || state.hasMore || retryFooter) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Box(Modifier.fillMaxWidth().heightIn(min = 60.dp), contentAlignment = Alignment.Center) {
-                    if (state.loading || !autoLoad || retryFooter) CatalogLoadStatus(state, onReauthenticate)
+                    if (discover) {
+                        if (state.loading) JasmineLoadingArc("正在加载下一页列表", 16.dp)
+                    } else if (state.loading || !autoLoad || retryFooter) {
+                        CatalogLoadStatus(state, onReauthenticate)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoverGridSkeleton(modifier: Modifier, horizontal: Dp, top: Dp, bottom: Dp) {
+    val colors = MaterialTheme.colorScheme
+    val pulse = rememberInfiniteTransition(label = "Catalog skeleton").animateFloat(
+        initialValue = 0.74f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "Skeleton opacity",
+    )
+    val lineHeight = with(LocalDensity.current) { MaterialTheme.typography.labelLarge.lineHeight.toDp() }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(4), userScrollEnabled = false,
+        modifier = modifier.fillMaxSize().graphicsLayer { alpha = pulse.value }
+            .semantics { contentDescription = "正在加载发现列表" },
+        contentPadding = PaddingValues(start = horizontal, end = horizontal, top = top + 4.dp, bottom = bottom + 18.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        items(12) {
+            Column {
+                Box(Modifier.fillMaxWidth().aspectRatio(0.79f)
+                    .background(colors.surfaceContainerHigh, RoundedCornerShape(9.dp)))
+                Box(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp).height(lineHeight),
+                    contentAlignment = Alignment.CenterStart) {
+                    Box(Modifier.fillMaxWidth(0.64f).height(8.dp)
+                        .background(colors.surfaceContainerHighest, RoundedCornerShape(4.dp)))
                 }
             }
         }
@@ -518,34 +691,5 @@ private fun CatalogLoadStatus(state: CatalogState, onReauthenticate: (() -> Unit
         state.failed -> JasmineRetryButton("列表", onRetry = { state.fetch() })
         state.items.isEmpty() -> Text("暂无结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
         else -> TextButton(onClick = { state.fetch() }) { Text("加载下一页") }
-    }
-}
-
-@Composable
-internal fun <T> CatalogMenu(options: List<Pair<T, String>>, selected: T, compact: Boolean = false, onSelect: (T) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    val label = (options.firstOrNull { it.first == selected } ?: options.first()).second
-    Box {
-        if (compact) {
-            Text(
-                label,
-                Modifier.heightIn(min = 48.dp)
-                    .clickable(interactionSource = null, indication = null, role = Role.Button) { expanded = true }
-                    .padding(horizontal = 12.dp)
-                    .wrapContentHeight(),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        } else {
-            TextButton(onClick = { expanded = true }) { Text(label) }
-        }
-        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
-            for ((value, label) in options) {
-                DropdownMenuItem(text = { Text(label) }, onClick = {
-                    expanded = false
-                    onSelect(value)
-                })
-            }
-        }
     }
 }

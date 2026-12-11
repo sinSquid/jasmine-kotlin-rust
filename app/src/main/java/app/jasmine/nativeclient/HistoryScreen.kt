@@ -76,10 +76,10 @@ internal fun HistoryScreen(progress: ReadingProgress, account: Long?, onAlbum: (
     if (clear) JasmineDialog(
         title = "清空历史和阅读进度？",
         onDismissRequest = { clear = false },
-        actions = {
-            TextButton(onClick = { clear = false }) { Text("取消") }
+        actions = { dismiss ->
+            TextButton(onClick = dismiss) { Text("取消") }
             Button(
-                onClick = { clear = false; scope.launch { progress.clearHistory(account); revision++ } },
+                onClick = { dismiss(); scope.launch { progress.clearHistory(account); revision++ } },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error,
                     contentColor = MaterialTheme.colorScheme.onError,

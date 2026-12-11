@@ -37,6 +37,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+internal enum class LoginStatus(val label: String) {
+    SignedOut("登录账号"),
+    Checking("正在验证登录"),
+    Authenticated("已登录"),
+    Expired("登录已失效"),
+    Unverified("登录状态待验证"),
+}
+
 internal class AccountSession private constructor(val uid: Long, val username: String, val payload: JSONObject) {
     fun encode(): String = payload.toString()
 
@@ -105,10 +113,10 @@ internal fun AccountDialog(
     }
     JasmineDialog(
         title = title,
-        onDismissRequest = { if (!busy) onClose() },
+        onDismissRequest = onClose,
+        dismissEnabled = !busy,
         scrollable = true,
-        frosted = true,
-        actions = { TextButton(enabled = !busy, onClick = onClose) { Text("关闭") } },
+        actions = { dismiss -> TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") } },
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),

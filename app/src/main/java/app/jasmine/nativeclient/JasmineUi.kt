@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
@@ -69,6 +70,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
@@ -93,6 +95,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -104,6 +110,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
@@ -155,6 +162,7 @@ private val LocalBookCoverPlaceholder = staticCompositionLocalOf<Lazy<ImageBitma
 
 @Composable
 internal fun JasmineTheme(dark: Boolean, content: @Composable () -> Unit) {
+    val modalBackdrop = LocalJasmineModalBackdrop.current ?: remember { JasmineModalBackdrop() }
     val resources = LocalContext.current.resources
     val lightCover = remember(resources) {
         lazy(LazyThreadSafetyMode.NONE) { ImageBitmap.imageResource(resources, R.drawable.cover_placeholder_light) }
@@ -162,7 +170,10 @@ internal fun JasmineTheme(dark: Boolean, content: @Composable () -> Unit) {
     val darkCover = remember(resources) {
         lazy(LazyThreadSafetyMode.NONE) { ImageBitmap.imageResource(resources, R.drawable.cover_placeholder_dark) }
     }
-    CompositionLocalProvider(LocalBookCoverPlaceholder provides if (dark) darkCover else lightCover) {
+    CompositionLocalProvider(
+        LocalBookCoverPlaceholder provides if (dark) darkCover else lightCover,
+        LocalJasmineModalBackdrop provides modalBackdrop,
+    ) {
         MaterialTheme(colorScheme = if (dark) night else daylight, typography = jasmineTypography, content = content)
     }
 }
@@ -184,18 +195,19 @@ internal fun jasmineTextFieldColors() = MaterialTheme.colorScheme.let { colors -
 @Composable
 internal fun JasmineGlass(
     modifier: Modifier = Modifier,
-    shape: RoundedCornerShape,
+    shape: Shape,
     dialog: Boolean = false,
     tint: Color = MaterialTheme.colorScheme.surface,
     gradientEnd: Color? = null,
+    fillOpacity: Float? = null,
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
-    val center = if (dialog && dark) 0.88f else 0.90f
-    val edge = if (dialog) 0.75f else center
+    val center = fillOpacity ?: if (dialog && dark) 0.88f else 0.90f
+    val edge = if (dialog && fillOpacity == null) 0.75f else center
     val highlight = if (dark) colors.outlineVariant else Color.White
-    val drawGlass = canBlurBackdrop || gradientEnd != null
+    val drawGlass = dialog || canBlurBackdrop || gradientEnd != null
     Surface(
         modifier = modifier,
         shape = shape,
@@ -260,7 +272,8 @@ internal fun JasmineLoadingOverlay() {
 
 internal enum class JasmineGlyph {
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
-    Favorite, FavoriteFilled, Download, ChapterList, Info,
+    Favorite, FavoriteFilled, Download, DownloadBatch, ChapterList, Info,
+    FolderManage, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
     CalendarTime, SortOrder, Star, Refresh, Check,
 }
 
@@ -355,6 +368,47 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(12f to 3.5f, 12f to 14.5f)
                 shape(8f to 10.5f, 12f to 14.5f, 16f to 10.5f)
                 shape(4.5f to 15f, 4.5f to 20f, 19.5f to 20f, 19.5f to 15f)
+            }
+            JasmineGlyph.DownloadBatch -> {
+                shape(4f to 15f, 4f to 4f, 13f to 4f)
+                box(7.5f, 7.5f, 8.5f, 12.5f, 1f)
+                shape(19f to 8f, 19f to 17.5f)
+                shape(16.5f to 15f, 19f to 17.5f, 21.5f to 15f)
+            }
+            JasmineGlyph.FolderManage, JasmineGlyph.FolderAdd -> {
+                shape(3f to 19.5f, 3f to 6f, 9f to 6f, 11f to 8.5f, 20.5f to 8.5f,
+                    20.5f to 19.5f, 3f to 19.5f)
+                if (glyph == JasmineGlyph.FolderAdd) {
+                    shape(12f to 11f, 12f to 17f)
+                    shape(9f to 14f, 15f to 14f)
+                } else {
+                    shape(7f to 12f, 17f to 12f)
+                    shape(7f to 16f, 17f to 16f)
+                    drawCircle(color, 1.3f * scale, point(10f, 12f))
+                    drawCircle(color, 1.3f * scale, point(14f, 16f))
+                }
+            }
+            JasmineGlyph.Edit -> {
+                shape(4f to 20f, 5f to 15f, 16.8f to 3.5f, 20.5f to 7.2f, 9f to 19f, 4f to 20f)
+                shape(14.5f to 5.8f, 18.2f to 9.5f)
+            }
+            JasmineGlyph.Trash -> {
+                shape(4f to 7f, 20f to 7f)
+                shape(8.5f to 7f, 8.5f to 4f, 15.5f to 4f, 15.5f to 7f)
+                shape(6f to 8f, 7f to 20f, 17f to 20f, 18f to 8f)
+                shape(10f to 10f, 10f to 16.5f)
+                shape(14f to 10f, 14f to 16.5f)
+            }
+            JasmineGlyph.BookTrash -> {
+                shape(11f to 20f, 4f to 20f, 4f to 4f, 18f to 4f, 18f to 9f)
+                shape(7.5f to 4f, 7.5f to 20f)
+                shape(12f to 13f, 21f to 13f)
+                shape(13.5f to 13f, 14f to 21f, 19f to 21f, 19.5f to 13f)
+                shape(15.5f to 13f, 15.5f to 11f, 18f to 11f, 18f to 13f)
+            }
+            JasmineGlyph.ReadOffline -> {
+                shape(12f to 7f, 8f to 5.5f, 3.5f to 5.5f, 3.5f to 18f, 8f to 18f, 12f to 19.5f,
+                    16f to 18f, 20.5f to 18f, 20.5f to 5.5f, 16f to 5.5f, 12f to 7f, 12f to 19.5f)
             }
             JasmineGlyph.ChapterList -> {
                 for (y in listOf(6f, 12f, 18f)) {
@@ -611,6 +665,56 @@ internal fun JasmineRetryLoading() {
 }
 
 @Composable
+internal fun loadingHasWaited(millis: Long): Boolean {
+    var ready by remember(millis) { mutableStateOf(millis == 0L) }
+    LaunchedEffect(millis) {
+        delay(millis)
+        ready = true
+    }
+    return ready
+}
+
+@Composable
+internal fun JasmineLoadingArc(description: String, diameter: Dp, delayMillis: Long = 120) {
+    if (!loadingHasWaited(delayMillis)) return
+    val colors = MaterialTheme.colorScheme
+    val angle = rememberInfiniteTransition(label = "Loading arc").animateFloat(
+        initialValue = 0f, targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(960, easing = LinearEasing)), label = "Arc angle",
+    )
+    Canvas(Modifier.size(diameter).semantics { contentDescription = description }) {
+        val stroke = 1.5.dp.toPx()
+        drawCircle(colors.onSurfaceVariant.copy(alpha = 0.12f), radius = (size.minDimension - stroke) / 2,
+            style = Stroke(width = stroke))
+        drawArc(colors.primary.copy(alpha = 0.76f), startAngle = angle.value - 90f,
+            sweepAngle = 95f, useCenter = false, topLeft = Offset(stroke / 2, stroke / 2),
+            size = Size(size.width - stroke, size.height - stroke),
+            style = Stroke(width = stroke, cap = StrokeCap.Round))
+    }
+}
+
+@Composable
+internal fun JasmineRetryIcon(description: String, enabled: Boolean = true, onRetry: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        Modifier.size(48.dp).clickable(enabled = enabled, onClick = onRetry)
+            .clearAndSetSemantics {
+                contentDescription = description
+                role = Role.Button
+                if (enabled) onClick {
+                    onRetry()
+                    true
+                } else disabled()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.size(34.dp).background(colors.surfaceContainerHigh, CircleShape), contentAlignment = Alignment.Center) {
+            JasmineIcon(JasmineGlyph.Refresh, Modifier.size(18.dp), color = colors.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
 internal fun DiscoverCategorySkeleton() {
     val colors = MaterialTheme.colorScheme
     val pulse = rememberInfiniteTransition(label = "Category loading").animateFloat(
@@ -692,14 +796,6 @@ internal fun DiscoverSearchButton(onSearch: () -> Unit) {
 internal fun BackIcon(onBack: () -> Unit) {
     IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "返回" }) {
         JasmineIcon(JasmineGlyph.Back, color = MaterialTheme.colorScheme.onSurface)
-    }
-}
-
-@Composable
-internal fun DetailHeader(title: String, onBack: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        BackIcon(onBack)
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
     }
 }
 

@@ -12,11 +12,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
@@ -54,15 +52,12 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -163,6 +158,7 @@ private fun SearchInput(value: String, onValueChange: (String) -> Unit, onSubmit
 
 @Composable
 internal fun DiscoverSearch(
+    visible: Boolean,
     progress: ReadingProgress,
     account: Long?,
     current: CatalogQuery.Search?,
@@ -173,9 +169,33 @@ internal fun DiscoverSearch(
     onDismiss: () -> Unit,
     onSearch: (CatalogQuery.Search) -> Unit,
 ) {
-    var input by remember { mutableStateOf(current?.query.orEmpty()) }
-    var field by remember { mutableStateOf(current?.field ?: 0) }
-    var order by remember { mutableStateOf(current?.order ?: "mr") }
+    JasmineModal(
+        onDismissRequest = onDismiss,
+        visible = visible,
+        layout = ModalLayout(
+            width = ModalSize.Fraction(0.90f), height = ModalSize.Fraction(0.72f),
+            maxWidth = null, maxHeight = null, viewport = ModalViewport.Window,
+        ),
+        glass = ModalGlassStyle(fillOpacity = 0.55f),
+    ) {
+        DiscoverSearchContent(progress, account, current, directory, directoryFailed, directoryLoading, onRetryDirectory, onSearch)
+    }
+}
+
+@Composable
+private fun DiscoverSearchContent(
+    progress: ReadingProgress,
+    account: Long?,
+    current: CatalogQuery.Search?,
+    directory: CatalogDirectory?,
+    directoryFailed: Boolean,
+    directoryLoading: Boolean,
+    onRetryDirectory: () -> Unit,
+    onSearch: (CatalogQuery.Search) -> Unit,
+) {
+    var input by remember(current) { mutableStateOf(current?.query.orEmpty()) }
+    var field by remember(current) { mutableStateOf(current?.field ?: 0) }
+    var order by remember(current) { mutableStateOf(current?.order ?: "mr") }
     var history by remember { mutableStateOf(emptyList<SearchEntry>()) }
     var historyError by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -195,69 +215,54 @@ internal fun DiscoverSearch(
         if (query.isNotEmpty()) onSearch(CatalogQuery.Search(query, field, order))
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-    ) {
-        Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.Center) {
-            val scrim = if (colors.background.luminance() < 0.5f) 0.24f else 0.14f
-            Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = scrim))
-                .clickable(onClick = onDismiss).clearAndSetSemantics {})
-            JasmineDialogPanel(
-                modifier = Modifier.fillMaxWidth(0.9f).fillMaxHeight(0.72f),
-                frosted = true,
-            ) {
-                Column(Modifier.padding(start = jasmineGutter, top = 16.dp, end = jasmineGutter)) {
-                    SearchInput(input, { input = it.take(200) }, ::submit)
-                    Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CatalogMenu(fields, field, compact = true) { field = it }
-                        CatalogMenu(catalogOrders, order, compact = true) { order = it }
-                    }
-                    BoxWithConstraints(Modifier.weight(1f).padding(top = 8.dp)) {
-                        val density = LocalDensity.current
-                        var headingHeight by remember { mutableIntStateOf(0) }
-                        val blocksHeight = (maxHeight - with(density) { headingHeight.toDp() } - 16.dp).coerceAtLeast(48.dp)
-                        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
-                            Column(
-                                Modifier.onSizeChanged { headingHeight = it.height }.padding(bottom = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                if (history.isNotEmpty() || historyError) {
-                                    HorizontalDivider(color = colors.outlineVariant)
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                        Text("搜索历史", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                                        if (history.isNotEmpty()) TextButton(onClick = {
-                                            scope.launch {
-                                                try {
-                                                    progress.clearSearches(account)
-                                                    history = emptyList()
-                                                    historyError = false
-                                                } catch (canceled: CancellationException) {
-                                                    throw canceled
-                                                } catch (_: Exception) {
-                                                    historyError = true
-                                                }
-                                            }
-                                        }) { Text("清空") }
-                                    }
-                                    if (historyError) Text("搜索历史无法读取或清空", color = colors.error)
-                                    if (history.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        for (entry in history) AssistChip(
-                                            onClick = { onSearch(CatalogQuery.Search(entry.query, entry.field, entry.order)) },
-                                            shape = RoundedCornerShape(8.dp),
-                                            colors = AssistChipDefaults.assistChipColors(containerColor = colors.surfaceContainerLow),
-                                            border = null,
-                                            label = { Text(entry.query, maxLines = 1) },
-                                        )
+    Column(Modifier.padding(start = jasmineGutter, top = 16.dp, end = jasmineGutter)) {
+        SearchInput(input, { input = it.take(200) }, ::submit)
+        Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            JasmineSelect(fields, field, plain = true) { field = it }
+            JasmineSelect(catalogOrders, order, plain = true) { order = it }
+        }
+        BoxWithConstraints(Modifier.weight(1f).padding(top = 8.dp)) {
+            val density = LocalDensity.current
+            var headingHeight by remember { mutableIntStateOf(0) }
+            val blocksHeight = (maxHeight - with(density) { headingHeight.toDp() } - 16.dp).coerceAtLeast(48.dp)
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+                Column(
+                    Modifier.onSizeChanged { headingHeight = it.height }.padding(bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (history.isNotEmpty() || historyError) {
+                        HorizontalDivider(color = colors.outlineVariant)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("搜索历史", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                            if (history.isNotEmpty()) TextButton(onClick = {
+                                scope.launch {
+                                    try {
+                                        progress.clearSearches(account)
+                                        history = emptyList()
+                                        historyError = false
+                                    } catch (canceled: CancellationException) {
+                                        throw canceled
+                                    } catch (_: Exception) {
+                                        historyError = true
                                     }
                                 }
-                                HorizontalDivider(color = colors.outlineVariant)
-                            }
-                            SearchBlocks(directory, directoryFailed, directoryLoading, blocksHeight, onRetryDirectory) { tag ->
-                                onSearch(CatalogQuery.Search(tag, field = 0, order = order))
-                            }
+                            }) { Text("清空") }
+                        }
+                        if (historyError) Text("搜索历史无法读取或清空", color = colors.error)
+                        if (history.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (entry in history) AssistChip(
+                                onClick = { onSearch(CatalogQuery.Search(entry.query, entry.field, entry.order)) },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = AssistChipDefaults.assistChipColors(containerColor = colors.surfaceContainerLow),
+                                border = null,
+                                label = { Text(entry.query, maxLines = 1) },
+                            )
                         }
                     }
+                    HorizontalDivider(color = colors.outlineVariant)
+                }
+                SearchBlocks(directory, directoryFailed, directoryLoading, blocksHeight, onRetryDirectory) { tag ->
+                    onSearch(CatalogQuery.Search(tag, field = 0, order = order))
                 }
             }
         }

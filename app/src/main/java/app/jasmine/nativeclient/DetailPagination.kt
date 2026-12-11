@@ -45,7 +45,7 @@ internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enab
         JasmineDialog(
             onDismissRequest = { selecting = false },
             title = "选择页码",
-            content = {
+            content = { dismiss ->
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(78.dp),
                     modifier = Modifier.heightIn(max = 320.dp),
@@ -54,7 +54,7 @@ internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enab
                         val target = index + 1
                         TextButton(
                             enabled = target != page,
-                            onClick = { selecting = false; onPage(target) },
+                            onClick = { dismiss(); onPage(target) },
                             contentPadding = PaddingValues(horizontal = 4.dp),
                         ) { Text("${target} 页") }
                     }

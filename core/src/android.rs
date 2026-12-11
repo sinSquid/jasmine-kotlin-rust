@@ -51,6 +51,7 @@ impl DispatchError {
                     ReaderError::Http(status) => json!({"kind": "http", "code": status}),
                     ReaderError::RateLimited(after) => json!({"kind": "http", "code": 429, "retry_after": after}),
                     ReaderError::Service(code) => json!({"kind": "service", "code": code}),
+                    ReaderError::Authentication => json!({"kind": "authentication"}),
                     ReaderError::Response | ReaderError::ResponseTooLarge => json!({"kind": "response"}),
                     _ => json!({"kind": "other"}),
                 };
@@ -100,6 +101,7 @@ enum Operation {
         username: String,
         password: String,
     },
+    ValidateSession,
     ToggleFavorite {
         id: u64,
     },
@@ -236,8 +238,12 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             Ok(json!({"message":client.check_in(day).map_err(|error| error.to_string())?}))
         }
         Operation::Login { .. } => return Err("invalid request".into()),
+        Operation::ValidateSession => {
+            client.validate_session().map_err(DispatchError::Api)?;
+            Ok(json!({"valid": true}))
+        }
         Operation::ToggleFavorite { id } => {
-            Ok(json!({"favorite": client.toggle_favorite(id).map_err(|error| error.to_string())?}))
+            Ok(json!({"favorite": client.toggle_favorite(id).map_err(DispatchError::Api)?}))
         }
         Operation::ProbeRoute { .. } | Operation::RefreshRoutes => return Err("invalid request".into()),
         Operation::Catalog {
@@ -298,6 +304,7 @@ fn response_for(input: &str) -> Value {
     };
     let timing = matches!(&request.operation,
         Operation::CatalogDirectory | Operation::Album { .. } | Operation::Chapter { .. } |
+        Operation::ToggleFavorite { .. } | Operation::ValidateSession |
         Operation::Catalog { filter: CatalogFilter::Browse { .. } | CatalogFilter::Search { .. }, .. }
     ).then(RequestTiming::start);
     let mut response = match dispatch(request) {

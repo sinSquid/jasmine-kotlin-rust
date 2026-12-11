@@ -194,10 +194,11 @@ internal fun Discussion(
         val close = { login = false; password = "" }
         JasmineDialog(
             title = "登录网页端发表评论",
-            onDismissRequest = { if (!sending) close() },
+            onDismissRequest = close,
+            dismissEnabled = !sending,
             scrollable = true,
-            actions = {
-                TextButton(enabled = !sending, onClick = close) { Text("取消") }
+            actions = { dismiss ->
+                TextButton(enabled = !sending, onClick = dismiss) { Text("取消") }
                 Button(enabled = !sending && username.isNotBlank() && password.isNotEmpty(), onClick = {
                     val valid = runCatching {
                         URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null }

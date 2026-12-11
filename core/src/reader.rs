@@ -502,6 +502,14 @@ impl ReaderClient {
         })
     }
 
+    pub fn validate_session(&self) -> Result<(), ReaderError> {
+        if !self.authenticated {
+            return Err(ReaderError::Authentication);
+        }
+        self.read_api("favorite", &[("page", "1"), ("folder_id", "0"), ("o", "mr")])
+            .map(|_| ())
+    }
+
     pub fn toggle_favorite(&self, album_id: u64) -> Result<bool, ReaderError> {
         if !self.authenticated || album_id == 0 {
             return Err(ReaderError::Authentication);

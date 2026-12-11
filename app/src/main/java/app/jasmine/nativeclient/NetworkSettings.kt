@@ -280,12 +280,12 @@ internal fun NetworkDialog(
 
     JasmineDialog(
         title = "网络设置",
-        onDismissRequest = { if (!busy) onClose() },
+        onDismissRequest = onClose,
+        dismissEnabled = !busy,
         scrollable = true,
-        frosted = true,
         toast = toast,
-        actions = {
-            TextButton(enabled = !busy, onClick = onClose) { Text("关闭") }
+        actions = { dismiss ->
+            TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") }
             Button(enabled = !busy, onClick = { runOperation { onSave(settings) } }) { Text("保存") }
         },
     ) {

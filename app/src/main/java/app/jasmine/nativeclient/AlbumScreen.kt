@@ -1,17 +1,25 @@
 package app.jasmine.nativeclient
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,11 +28,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,12 +46,27 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 private class ChapterOpening(val targetId: Long, val open: suspend () -> Unit)
 
@@ -62,6 +82,7 @@ internal fun AlbumScreen(
     onDownload: (List<ChapterLink>) -> Unit,
     onFavorite: () -> Unit,
     onMove: () -> Unit,
+    onSearchTerm: (String, Int) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(album.id) { mutableStateOf(false) }
@@ -118,10 +139,12 @@ internal fun AlbumScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
                     BookCover(album.id, gateway, Modifier.width(104.dp).height(146.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.Top) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                            val titleStyle = MaterialTheme.typography.headlineSmall
                             Text(
                                 album.title, Modifier.weight(1f),
-                                style = MaterialTheme.typography.headlineSmall,
+                                style = titleStyle.copy(fontSize = (titleStyle.fontSize.value - 2).sp,
+                                    lineHeight = (titleStyle.lineHeight.value - 2).sp),
                                 fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
                             )
                             val favorite = album.favorite
@@ -129,7 +152,7 @@ internal fun AlbumScreen(
                                 IconButton(
                                     onClick = onFavorite,
                                     enabled = enabled,
-                                    modifier = Modifier.semantics {
+                                    modifier = Modifier.size(48.dp).semantics {
                                         contentDescription = if (favorite) "取消收藏" else "加入收藏"
                                     },
                                 ) {
@@ -137,27 +160,31 @@ internal fun AlbumScreen(
                                         if (favorite) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
                                         color = when {
                                             !enabled -> colors.onSurface.copy(alpha = 0.38f)
-                                            favorite -> colors.primary
+                                            favorite -> colors.error
                                             else -> colors.onSurfaceVariant
                                         },
                                     )
                                 }
                             }
                         }
-                        if (album.authors.isNotEmpty()) Text(album.authors.joinToString("、"), color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodyMedium)
-                        if (album.tags.isNotEmpty()) Text(album.tags.joinToString(" · "), color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        if (album.authors.isNotEmpty()) AlbumSearchTerms(
+                            album.authors, "、", MaterialTheme.typography.bodyMedium, enabled && !posting,
+                        ) { onSearchTerm(it, 2) }
+                        if (album.tags.isNotEmpty()) AlbumSearchTerms(
+                            album.tags, " · ", MaterialTheme.typography.labelMedium, enabled && !posting, maxLines = 3,
+                        ) { onSearchTerm(it, 3) }
                         if (account != null && album.favorite == true) {
                             TextButton(enabled = enabled, onClick = onMove) { Text("移动收藏") }
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val compactPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Button(
                         onClick = { firstChapter?.let(::openChapter) },
                         enabled = enabled && firstChapter != null && pendingChapter?.targetId != firstChapter.id,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.width(80.dp).heightIn(min = 48.dp),
+                        contentPadding = compactPadding,
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.secondaryContainer,
@@ -166,27 +193,22 @@ internal fun AlbumScreen(
                     ) {
                         Text("从零开始")
                     }
+                    Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = { onResume?.let { requestChapter(ChapterOpening(0L, it)) } },
                         enabled = enabled && onResume != null && pendingChapter?.targetId != 0L,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.width(80.dp).heightIn(min = 48.dp),
+                        contentPadding = compactPadding,
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         Text("继续阅读")
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TextButton(
-                        onClick = { onDownload(album.chapters) },
-                        enabled = enabled && album.chapters.isNotEmpty(),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("下载本书") }
-                    TextButton(
-                        onClick = { onDownload(selectedChapters) },
-                        enabled = enabled && selectedChapters.isNotEmpty(),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(if (selectedChapters.isEmpty()) "批量下载" else "批量下载 (${selectedChapters.size})")
+                    Spacer(Modifier.weight(1f))
+                    AlbumDownloadIcon(JasmineGlyph.Download, "下载本书", enabled && album.chapters.isNotEmpty()) {
+                        onDownload(album.chapters)
+                    }
+                    AlbumDownloadIcon(JasmineGlyph.DownloadBatch, "批量下载", enabled && selectedChapters.isNotEmpty()) {
+                        onDownload(selectedChapters)
                     }
                 }
             }
@@ -204,7 +226,7 @@ internal fun AlbumScreen(
         }
         item(key = "detail-tabs") {
             Column {
-                Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.height(40.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     JasmineTab("章节 ${album.chapters.size}", !comments, onClick = { comments = false }, enabled = !posting)
                     JasmineTab("评论", comments, onClick = {
                         chapterJob?.cancel()
@@ -252,37 +274,22 @@ internal fun AlbumScreen(
                     }
                 }
                 items(chapters) { chapter ->
-                    Column {
-                        ListItem(
-                            modifier = Modifier.clickable(
-                                enabled = enabled && pendingChapter?.targetId != chapter.id,
-                            ) { openChapter(chapter) },
-                            colors = ListItemDefaults.colors(containerColor = colors.background),
-                            headlineContent = { Text(chapter.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                            leadingContent = {
-                                Checkbox(
-                                    checked = chapter.id in selectedIdSet,
-                                    enabled = enabled,
-                                    onCheckedChange = { checked ->
-                                        selectedIds = if (checked) selectedIds + chapter.id
-                                            else selectedIds.filterNot { it == chapter.id }.toLongArray()
-                                    },
-                                    modifier = Modifier.semantics { contentDescription = "选择 ${chapter.title}" },
-                                )
-                            },
-                            trailingContent = {
-                                IconButton(
-                                    enabled = enabled,
-                                    onClick = { onDownload(listOf(chapter)) },
-                                    modifier = Modifier.semantics { contentDescription = "下载章节" },
-                                ) {
-                                    JasmineIcon(
-                                        JasmineGlyph.Download,
-                                        color = if (enabled) colors.primary else colors.onSurface.copy(alpha = 0.38f),
-                                    )
-                                }
-                            },
-                        )
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            ChapterCheckbox(chapter.id in selectedIdSet, enabled, "选择 ${chapter.title}") { checked ->
+                                selectedIds = if (checked) selectedIds + chapter.id
+                                    else selectedIds.filterNot { it == chapter.id }.toLongArray()
+                            }
+                            Box(
+                                Modifier.weight(1f).heightIn(min = 48.dp)
+                                    .clickable(enabled = enabled && pendingChapter?.targetId != chapter.id,
+                                        role = Role.Button) { openChapter(chapter) }.padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(chapter.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            AlbumDownloadIcon(JasmineGlyph.Download, "下载章节", enabled) { onDownload(listOf(chapter)) }
+                        }
                         HorizontalDivider(color = colors.outlineVariant)
                     }
                 }
@@ -306,5 +313,71 @@ internal fun AlbumScreen(
                 scope.launch { chapterListState.scrollToItem(tabsIndex) }
             }
         })
+    }
+}
+
+@Composable
+private fun AlbumSearchTerms(
+    terms: List<String>, separator: String, style: TextStyle, enabled: Boolean,
+    maxLines: Int = Int.MAX_VALUE, onSearch: (String) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val link = TextLinkStyles(style = SpanStyle(color = colors.primary),
+        pressedStyle = SpanStyle(color = colors.onPrimaryContainer, background = colors.primaryContainer))
+    val text = buildAnnotatedString {
+        terms.forEachIndexed { index, term ->
+            if (index > 0) append(separator)
+            if (enabled && term.isNotBlank()) {
+                withLink(LinkAnnotation.Clickable(term, link, linkInteractionListener = { onSearch(term) })) { append(term) }
+            } else append(term)
+        }
+    }
+    Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+}
+
+@Composable
+private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    IconButton(onClick = onClick, enabled = enabled,
+        modifier = Modifier.size(48.dp).semantics { contentDescription = description }) {
+        JasmineIcon(icon, Modifier.size(20.dp),
+            color = if (enabled) colors.primary else colors.onSurface.copy(alpha = 0.38f))
+    }
+}
+
+@Composable
+private fun ChapterCheckbox(checked: Boolean, enabled: Boolean, description: String, onChecked: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val outline = when {
+        !enabled -> colors.onSurface.copy(alpha = 0.38f)
+        checked -> colors.primary
+        else -> colors.outline
+    }
+    val shape = RoundedCornerShape(2.dp)
+    Box(
+        Modifier.size(48.dp)
+            .toggleable(value = checked, enabled = enabled, role = Role.Checkbox,
+                interactionSource = interaction, indication = null, onValueChange = onChecked)
+            .clearAndSetSemantics {
+                role = Role.Checkbox
+                contentDescription = description
+                toggleableState = if (checked) ToggleableState.On else ToggleableState.Off
+                if (enabled) onClick {
+                    onChecked(!checked)
+                    true
+                } else disabled()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.size(18.dp).background(if (checked) outline else Color.Transparent, shape)
+            .border(1.5.dp, outline, shape), contentAlignment = Alignment.Center) {
+            if (pressed && enabled) {
+                val tint = if (checked) colors.onPrimary else colors.primary
+                Box(Modifier.size(14.dp).background(tint.copy(alpha = 0.20f), RoundedCornerShape(1.dp)))
+            }
+            if (checked) JasmineIcon(JasmineGlyph.Check, Modifier.size(16.dp), color = colors.onPrimary)
+        }
     }
 }

@@ -73,11 +73,11 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, sa
     }
     JasmineDialog(
         title = "应用与阅读设置",
-        onDismissRequest = { if (!busy) close() },
+        onDismissRequest = close,
+        dismissEnabled = !busy,
         scrollable = true,
-        frosted = true,
-        actions = {
-            TextButton(enabled = !busy, onClick = close) { Text("关闭") }
+        actions = { dismiss ->
+            TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") }
             Button(enabled = !busy, onClick = {
                 busy = true
                 scope.launch {
@@ -90,11 +90,11 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, sa
         },
     ) {
         Text("主题")
-        CatalogMenu(AppTheme.entries.map { it to it.label }, option.theme) { option = option.copy(theme = it) }
+        JasmineSelect(AppTheme.entries.map { it to it.label }, option.theme) { option = option.copy(theme = it) }
         Text("阅读模式")
-        CatalogMenu(ReaderLayout.entries.map { it to it.label }, option.layout) { option = option.copy(layout = it) }
+        JasmineSelect(ReaderLayout.entries.map { it to it.label }, option.layout) { option = option.copy(layout = it) }
         Text("阅读方向")
-        CatalogMenu(ReaderDirection.entries.map { it to it.label }, option.direction) { option = option.copy(direction = it) }
+        JasmineSelect(ReaderDirection.entries.map { it to it.label }, option.direction) { option = option.copy(direction = it) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("音量键翻页", Modifier.weight(1f))
             Switch(option.volumeKeys, onCheckedChange = { option = option.copy(volumeKeys = it) })

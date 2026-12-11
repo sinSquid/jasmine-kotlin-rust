@@ -6,8 +6,11 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -31,6 +34,7 @@ internal data class PageLocation(val file: File, val width: Int, val height: Int
 internal class WebsiteVerificationRequired : IOException()
 internal class FavoriteLoginRequired : IOException()
 internal class ApiFailure(val kind: String, val code: Long?, val retryAfter: String? = null) : IOException() {
+    val loginRejected: Boolean get() = kind == "authentication" || code == 401L
     val rateLimited: Boolean get() = code == 429L && (kind == "http" || kind == "service")
     val retryable: Boolean get() = kind == "timeout" || (kind == "http" && (code == 500L || code != null && code in 502L..504L))
     val userMessage: String get() = when {
@@ -80,6 +84,7 @@ internal class ReaderGateway(
     private val proxy: String? = null,
     private val session: AccountSession? = null,
 ) {
+    private val pageRequests = ConcurrentHashMap<Pair<Chapter, Int>, CompletableDeferred<PageLocation>>()
     private val apiOrigin = api ?: NetworkRoute.Api.defaultOrigin
 
     fun browseOnCooldown(): Boolean {
@@ -146,9 +151,13 @@ internal class ReaderGateway(
         AccountSession.decode(data.toString()) ?: throw IOException("invalid login response")
     }
 
-    suspend fun toggleFavorite(id: Long): Boolean = withContext(background) {
-        invoke(JSONObject().put("method", "toggle_favorite").put("id", id)).getBoolean("favorite")
+    suspend fun validateSession() {
+        measuredApi("favorite/session", JSONObject().put("method", "validate_session")) { Unit }
     }
+
+    suspend fun toggleFavorite(id: Long): Boolean = measuredApi(
+        "favorite/toggle", JSONObject().put("method", "toggle_favorite").put("id", id),
+    ) { it.getBoolean("favorite") }
 
     suspend fun manageFolder(operation: String, folder: Long? = null, name: String? = null, album: Long? = null) = withContext(background) {
         val mutation = JSONObject().put("operation", operation).put("folder", folder).put("name", name).put("album", album)
@@ -249,8 +258,30 @@ internal class ReaderGateway(
     ) { data -> Chapter(data.getString("title"), data.getJSONArray("pages").length(), data) }
 
     suspend fun page(chapter: Chapter, index: Int, viewportWidth: Int): ReaderPage = withContext(readerIo) {
+        val location = pageLocation(chapter, index)
         cache.read(session?.uid) { directory ->
-            decodePage(fetch(chapter, index, directory), viewportWidth)
+            val available = if (location.file.isFile) location else fetch(chapter, index, directory)
+            decodePage(available, viewportWidth)
+        }
+    }
+
+    suspend fun preloadPage(chapter: Chapter, index: Int) {
+        withContext(preloadIo) { pageLocation(chapter, index) }
+    }
+
+    private suspend fun pageLocation(chapter: Chapter, index: Int): PageLocation {
+        currentCoroutineContext().ensureActive()
+        val key = chapter to index
+        val pending = CompletableDeferred<PageLocation>()
+        pageRequests.putIfAbsent(key, pending)?.let { return it.await() }
+        try {
+            return cache.read(session?.uid) { directory -> fetch(chapter, index, directory) }
+                .also { pending.complete(it) }
+        } catch (error: Throwable) {
+            pending.completeExceptionally(error)
+            throw error
+        } finally {
+            pageRequests.remove(key, pending)
         }
     }
 
@@ -301,6 +332,8 @@ internal class ReaderGateway(
         private val background = Dispatchers.IO.limitedParallelism(2)
         @OptIn(ExperimentalCoroutinesApi::class)
         private val readerIo = Dispatchers.IO.limitedParallelism(2)
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private val preloadIo = Dispatchers.IO.limitedParallelism(1)
         @OptIn(ExperimentalCoroutinesApi::class)
         private val artworkIo = Dispatchers.IO.limitedParallelism(2)
     }
