@@ -25,12 +25,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun HistoryScreen(progress: ReadingProgress, account: Long?, onAlbum: (Long) -> Unit,
-    onSearch: (SearchEntry) -> Unit, onResume: (ReadingPosition) -> Unit) {
+    onSearch: (SearchEntry) -> Unit, onResume: (ReadingPosition) -> Unit, bottomPadding: Dp) {
     var revision by remember { mutableIntStateOf(0) }
     var clear by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -39,7 +40,8 @@ internal fun HistoryScreen(progress: ReadingProgress, account: Long?, onAlbum: (
     }
     val colors = MaterialTheme.colorScheme
     val hasHistory = snapshot.positions.isNotEmpty() || snapshot.albums.isNotEmpty() || snapshot.searches.isNotEmpty()
-    LazyColumn(contentPadding = PaddingValues(horizontal = jasmineGutter, vertical = 6.dp)) {
+    LazyColumn(contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter,
+        top = 6.dp, bottom = 6.dp + bottomPadding)) {
         if (!hasHistory) {
             item {
                 Text("暂无历史记录", Modifier.padding(vertical = 24.dp),

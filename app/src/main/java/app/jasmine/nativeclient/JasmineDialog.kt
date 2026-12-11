@@ -57,6 +57,7 @@ internal fun JasmineDialog(
     onDismissRequest: () -> Unit,
     scrollable: Boolean = false,
     frosted: Boolean = false,
+    toast: JasmineToastState? = null,
     actions: (@Composable RowScope.() -> Unit)? = null,
     content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
@@ -66,6 +67,7 @@ internal fun JasmineDialog(
                 Modifier.widthIn(max = 480.dp).fillMaxWidth(0.93f).heightIn(max = maxHeight * 0.88f),
                 frosted = frosted,
             ) {
+                if (toast != null) JasmineToastHost(toast, abovePanel = true)
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     JasmineDialogTitle(title)
                     if (content != null) {

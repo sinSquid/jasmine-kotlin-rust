@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +40,7 @@ internal fun OfflineShelf(
     open: (DownloadEntry) -> Unit,
     retry: (DownloadKey) -> Unit,
     delete: suspend (List<DownloadKey>) -> Unit,
+    bottomPadding: Dp,
 ) {
     val entries by produceState(emptyList<DownloadEntry>(), store, account) {
         OfflineStore.changes.collect { value = withContext(Dispatchers.IO) { store.list(account) } }
@@ -105,7 +107,7 @@ internal fun OfflineShelf(
     }
 
     LazyColumn(
-        contentPadding = PaddingValues(horizontal = jasmineGutter, vertical = 12.dp),
+        contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 12.dp, bottom = 12.dp + bottomPadding),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         items(books, key = { it.first().key.album }) { chapters ->

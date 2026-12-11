@@ -2,12 +2,23 @@ package app.jasmine.nativeclient
 
 import android.graphics.Bitmap
 import android.os.Build
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +32,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.CircularProgressIndicator
@@ -33,25 +47,50 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -61,8 +100,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private val daylight = lightColorScheme(
     primary = Color(0xFF31577C), onPrimary = Color.White,
@@ -103,9 +149,22 @@ private val jasmineTypography = Typography().let { type ->
     )
 }
 
+private val LocalBookCoverPlaceholder = staticCompositionLocalOf<Lazy<ImageBitmap>> {
+    error("BookCover requires JasmineTheme")
+}
+
 @Composable
 internal fun JasmineTheme(dark: Boolean, content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = if (dark) night else daylight, typography = jasmineTypography, content = content)
+    val resources = LocalContext.current.resources
+    val lightCover = remember(resources) {
+        lazy(LazyThreadSafetyMode.NONE) { ImageBitmap.imageResource(resources, R.drawable.cover_placeholder_light) }
+    }
+    val darkCover = remember(resources) {
+        lazy(LazyThreadSafetyMode.NONE) { ImageBitmap.imageResource(resources, R.drawable.cover_placeholder_dark) }
+    }
+    CompositionLocalProvider(LocalBookCoverPlaceholder provides if (dark) darkCover else lightCover) {
+        MaterialTheme(colorScheme = if (dark) night else daylight, typography = jasmineTypography, content = content)
+    }
 }
 
 internal val canBlurBackdrop: Boolean
@@ -127,25 +186,30 @@ internal fun JasmineGlass(
     modifier: Modifier = Modifier,
     shape: RoundedCornerShape,
     dialog: Boolean = false,
+    tint: Color = MaterialTheme.colorScheme.surface,
+    gradientEnd: Color? = null,
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < 0.5f
-    val tint = colors.surface
     val center = if (dialog && dark) 0.88f else 0.90f
     val edge = if (dialog) 0.75f else center
     val highlight = if (dark) colors.outlineVariant else Color.White
+    val drawGlass = canBlurBackdrop || gradientEnd != null
     Surface(
         modifier = modifier,
         shape = shape,
-        color = if (canBlurBackdrop) Color.Transparent else tint,
+        color = if (drawGlass) Color.Transparent else tint,
         contentColor = colors.onSurface,
         border = BorderStroke(1.dp, colors.outlineVariant),
     ) {
-        if (canBlurBackdrop) {
+        if (drawGlass) {
             Box(Modifier.drawWithCache {
                 val rim = (14.dp.toPx() / size.height.coerceAtLeast(1f)).coerceAtMost(0.25f)
-                val fill = Brush.verticalGradient(
+                val fill = if (gradientEnd != null) Brush.linearGradient(
+                    listOf(tint.copy(alpha = center), gradientEnd.copy(alpha = center)),
+                    end = Offset(size.width, size.height),
+                ) else Brush.verticalGradient(
                     0f to tint.copy(alpha = edge),
                     rim to tint.copy(alpha = center),
                     (1f - rim) to tint.copy(alpha = center),
@@ -196,12 +260,15 @@ internal fun JasmineLoadingOverlay() {
 
 internal enum class JasmineGlyph {
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
-    Favorite, FavoriteFilled, Download,
+    Favorite, FavoriteFilled, Download, ChapterList, Info,
+    CalendarTime, SortOrder, Star, Refresh, Check,
 }
 
-internal enum class MainTab(val label: String, val icon: JasmineGlyph) {
-    Discover("发现", JasmineGlyph.Discover), Library("书架", JasmineGlyph.Library),
-    History("历史", JasmineGlyph.History), Settings("设置", JasmineGlyph.Settings),
+internal enum class MainTab(val label: String, val icon: JasmineGlyph, val color: Color, val darkColor: Color) {
+    Discover("发现", JasmineGlyph.Discover, Color(0xFF3458B5), Color(0xFFA0B8FF)),
+    Library("书架", JasmineGlyph.Library, Color(0xFF2F6655), Color(0xFF88CAB2)),
+    History("历史", JasmineGlyph.History, Color(0xFFA25345), Color(0xFFEEA28F)),
+    Settings("设置", JasmineGlyph.Settings, Color(0xFF694D80), Color(0xFFC8ADE2)),
 }
 
 @Composable
@@ -221,6 +288,12 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
         fun circle(x: Float, y: Float, radius: Float) = drawCircle(color, radius * scale, point(x, y), style = stroke)
         fun box(x: Float, y: Float, w: Float, h: Float, r: Float = 2f) = drawRoundRect(color, point(x, y), Size(w * scale, h * scale), CornerRadius(r * scale), style = stroke)
         when (glyph) {
+            JasmineGlyph.Check -> shape(5f to 12f, 10f to 17f, 19f to 7f)
+            JasmineGlyph.Info -> {
+                circle(12f, 12f, 9f)
+                shape(12f to 11f, 12f to 16f)
+                drawCircle(color, scale, point(12f, 8f))
+            }
             JasmineGlyph.Discover -> { circle(12f, 12f, 9f); shape(15.8f to 8.2f, 13.6f to 13.6f, 8.2f to 15.8f, 10.4f to 10.4f, closed = true) }
             JasmineGlyph.Library -> { box(4f, 4f, 5f, 16f, 1f); box(10.5f, 4f, 4.5f, 16f, 1f); shape(16.8f to 5f, 20.3f to 19.5f) }
             JasmineGlyph.History -> { circle(12f, 12f, 9f); shape(12f to 7f, 12f to 12f, 15.6f to 14.5f) }
@@ -229,6 +302,35 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 drawCircle(color, 2f * scale, point(9f, 6f)); drawCircle(color, 2f * scale, point(15f, 12f)); drawCircle(color, 2f * scale, point(10f, 18f))
             }
             JasmineGlyph.Search -> { circle(10.5f, 10.5f, 6.2f); shape(15.2f to 15.2f, 20f to 20f) }
+            JasmineGlyph.CalendarTime -> {
+                shape(7f to 3f, 7f to 7f)
+                shape(15f to 3f, 15f to 7f)
+                shape(19f to 10f, 19f to 5f, 4f to 5f, 4f to 20f, 10f to 20f)
+                shape(4f to 9f, 19f to 9f)
+                circle(16.5f, 16.5f, 4.5f)
+                shape(16.5f to 14f, 16.5f to 16.5f, 18.5f to 17.5f)
+            }
+            JasmineGlyph.SortOrder -> {
+                shape(4f to 6f, 13f to 6f)
+                shape(4f to 12f, 11f to 12f)
+                shape(4f to 18f, 8f to 18f)
+                shape(18f to 5f, 18f to 19f)
+                shape(14.5f to 15.5f, 18f to 19f, 21.5f to 15.5f)
+            }
+            JasmineGlyph.Star -> {
+                val star = Path().apply {
+                    moveTo(12f * scale, 2.5f * scale)
+                    val points = arrayOf(15f to 8.6f, 21.8f to 9.6f, 16.9f to 14.4f,
+                        18f to 21.2f, 12f to 18f, 6f to 21.2f, 7.1f to 14.4f, 2.2f to 9.6f, 9f to 8.6f)
+                    for ((x, y) in points) lineTo(x * scale, y * scale)
+                    close()
+                }
+                drawPath(star, color, style = stroke)
+            }
+            JasmineGlyph.Refresh -> {
+                drawArc(color, -65f, 270f, false, point(4.5f, 4.5f), Size(15f * scale, 15f * scale), style = stroke)
+                shape(15f to 2.5f, 15f to 7f, 19.5f to 7f)
+            }
             JasmineGlyph.Book -> { box(5f, 3.5f, 14f, 17f); shape(9f to 4f, 9f to 20f); shape(12f to 8.5f, 16f to 8.5f) }
             JasmineGlyph.Back -> { shape(14f to 5f, 7f to 12f, 14f to 19f); shape(7f to 12f, 21f to 12f) }
             JasmineGlyph.Next -> shape(9f to 6f, 15f to 12f, 9f to 18f)
@@ -254,6 +356,12 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(8f to 10.5f, 12f to 14.5f, 16f to 10.5f)
                 shape(4.5f to 15f, 4.5f to 20f, 19.5f to 20f, 19.5f to 15f)
             }
+            JasmineGlyph.ChapterList -> {
+                for (y in listOf(6f, 12f, 18f)) {
+                    drawCircle(color, scale, point(5f, y))
+                    shape(9f to y, 20f to y)
+                }
+            }
             JasmineGlyph.Account -> { circle(12f, 7.7f, 3.4f); box(5f, 13.5f, 14f, 6.5f, 3f) }
             JasmineGlyph.Network -> { shape(4f to 17f, 4f to 19f); shape(9f to 13f, 9f to 19f); shape(14f to 9f, 14f to 19f); shape(19f to 5f, 19f to 19f) }
             JasmineGlyph.CheckIn -> {
@@ -267,38 +375,137 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
     }
 }
 
+internal val mainNavigationRowHeight = 52.dp
+
 @Composable
-internal fun MainNavigation(selected: MainTab, enabled: Boolean, onSelect: (MainTab) -> Unit) {
+internal fun navigationBackdrop(height: Dp, surface: NavigationGlassBackdrop): Modifier {
+    if (!canBlurBackdrop || height <= 0.dp) return Modifier
+    val content = rememberGraphicsLayer()
+    val backdrop = surface.layer
+    val background = MaterialTheme.colorScheme.background
+    return Modifier.onGloballyPositioned { surface.coordinates = it }.drawWithCache {
+        val top = (size.height - height.toPx()).roundToInt().coerceAtLeast(0)
+        // Include the content above the bar so the blur does not end at a hard edge.
+        val sampleTop = (top - 48.dp.roundToPx()).coerceAtLeast(0)
+        surface.sampleTop = sampleTop
+        val sampleSize = IntSize(size.width.roundToInt(), size.height.roundToInt() - sampleTop)
+        val radius = 24.dp.toPx()
+        backdrop.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
+        onDrawWithContent {
+            if (sampleSize.width <= 0 || sampleSize.height <= 0) {
+                drawContent()
+            } else {
+                content.record {
+                    drawRect(background)
+                    this@onDrawWithContent.drawContent()
+                }
+                drawLayer(content)
+                backdrop.record(size = sampleSize) {
+                    translate(top = -sampleTop.toFloat()) { drawLayer(content) }
+                }
+                clipRect(top = top.toFloat()) {
+                    translate(top = sampleTop.toFloat()) { drawLayer(backdrop) }
+                }
+            }
+        }
+    }
+}
+
+private const val navigationWaveExpansionMillis = 520
+
+private enum class NavigationWavePhase { Pressed, Released, Canceled }
+
+private class NavigationWave(val tab: MainTab, val press: PressInteraction.Press) {
+    val expansion = Animatable(0f)
+    val opacity = Animatable(1f)
+    var phase by mutableStateOf(NavigationWavePhase.Pressed)
+}
+
+@Composable
+internal fun MainNavigation(
+    selected: MainTab,
+    enabled: Boolean,
+    bottomInset: Dp,
+    backdrop: NavigationGlassBackdrop,
+    modifier: Modifier = Modifier,
+    onSizeChanged: (IntSize) -> Unit,
+    onSelect: (MainTab) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
-    Surface(color = colors.surface.copy(alpha = 0.94f)) {
-        Column {
-            HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = colors.outlineVariant)
+    val dark = colors.surface.luminance() < 0.5f
+    val inactiveTabColor = if (dark) Color(0xFFA3A3A3) else Color(0xFF646464)
+    val dividerColor = if (dark) Color(0xFFD9EAFF).copy(alpha = 0.25f) else Color.White.copy(alpha = 0.85f)
+    val glassAlpha = if (canBlurBackdrop) 0.70f else 0.96f
+    val glass = Brush.verticalGradient(
+        listOf(colors.surface.copy(alpha = glassAlpha), colors.surfaceContainerLow.copy(alpha = glassAlpha + 0.04f)),
+    )
+    var glassCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var wave by remember { mutableStateOf<NavigationWave?>(null) }
+    val activeWave = wave
+    LaunchedEffect(activeWave) {
+        if (activeWave != null) {
+            val expansion = launch {
+                activeWave.expansion.animateTo(1f, tween(navigationWaveExpansionMillis, easing = LinearEasing))
+            }
+            val phase = snapshotFlow { activeWave.phase }.first { it != NavigationWavePhase.Pressed }
+            if (phase == NavigationWavePhase.Canceled) {
+                expansion.cancel()
+                activeWave.opacity.animateTo(0f, tween(70))
+            } else {
+                expansion.join()
+            }
+            if (wave === activeWave) wave = null
+        }
+    }
+    Box(
+        modifier.fillMaxWidth().onSizeChanged(onSizeChanged)
+            .onGloballyPositioned { glassCoordinates = it }
+            .clipToBounds().background(glass),
+    ) {
+        Column(Modifier.padding(bottom = bottomInset)) {
+            HorizontalDivider(color = dividerColor)
             Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 6.dp)) {
                 for (tab in MainTab.entries) {
+                    val interaction = remember { MutableInteractionSource() }
+                    LaunchedEffect(interaction) {
+                        interaction.interactions.collect { event ->
+                            when (event) {
+                                is PressInteraction.Press -> wave = NavigationWave(tab, event)
+                                is PressInteraction.Release -> wave?.takeIf { it.press === event.press }
+                                    ?.phase = NavigationWavePhase.Released
+                                is PressInteraction.Cancel -> wave?.takeIf { it.press === event.press }
+                                    ?.phase = NavigationWavePhase.Canceled
+                            }
+                        }
+                    }
                     val active = selected == tab
-                    val color = if (active) colors.primary else colors.onSurfaceVariant
-                    Column(
-                        Modifier.weight(1f).heightIn(min = 52.dp)
-                            .selectable(active, enabled = enabled, role = Role.Tab) { onSelect(tab) },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+                    val tabColor = if (!active) inactiveTabColor else if (dark) tab.darkColor else tab.color
+                    Box(
+                        Modifier.weight(1f).heightIn(min = mainNavigationRowHeight)
+                            .selectable(active, interaction, indication = null, enabled = enabled, role = Role.Tab) { onSelect(tab) },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            Modifier.width(46.dp).height(26.dp)
-                                .background(
-                                    if (active) colors.primary else Color.Transparent,
-                                    RoundedCornerShape(13.dp),
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            JasmineIcon(
-                                tab.icon,
-                                Modifier.size(20.dp),
-                                color = if (active) colors.onPrimary else color,
+                        if (activeWave?.tab == tab) {
+                            NavigationWaterRipple(
+                                modifier = Modifier.matchParentSize(),
+                                position = activeWave.press.pressPosition,
+                                progress = { activeWave.expansion.value },
+                                opacity = { activeWave.opacity.value },
+                                backdrop = backdrop,
+                                glass = glass,
+                                glassCoordinates = glassCoordinates,
+                                dark = dark,
                             )
                         }
-                        Text(tab.label, color = color, style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Box(Modifier.height(26.dp), contentAlignment = Alignment.Center) {
+                                JasmineIcon(tab.icon, Modifier.size(20.dp), color = tabColor)
+                            }
+                            Text(tab.label, color = tabColor, style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }
@@ -322,20 +529,161 @@ internal fun JasmineTab(label: String, selected: Boolean, onClick: () -> Unit, e
     }
 }
 
+private val discoverCategoryShape = RoundedCornerShape(8.dp)
+internal val discoverCategorySpacing = 2.dp
+private val lightCategoryGradients = listOf(
+    Color(0xFFEDF4FF) to Color(0xFFDCE9F8),
+    Color(0xFFF3EEFC) to Color(0xFFE7DFF5),
+    Color(0xFFEAF6F3) to Color(0xFFD8EDE7),
+    Color(0xFFF7F2EB) to Color(0xFFEEE3D6),
+)
+private val darkCategoryGradients = listOf(
+    Color(0xFF22354B) to Color(0xFF1B2A3E),
+    Color(0xFF332C47) to Color(0xFF272138),
+    Color(0xFF203B38) to Color(0xFF192E2D),
+    Color(0xFF3D342C) to Color(0xFF302821),
+)
+
+@Composable
+internal fun DiscoverCategoryTab(categoryId: String, label: String, selected: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val pressed = interaction.collectIsPressedAsState()
+    val gradients = if (colors.surface.luminance() < 0.5f) darkCategoryGradients else lightCategoryGradients
+    val (startColor, endColor) = gradients[Math.floorMod(categoryId.hashCode(), gradients.size)]
+    val shade = (if (selected) 0.08f else 0f) + (if (pressed.value) 0.10f else 0f)
+    val bringIntoView = remember { BringIntoViewRequester() }
+    LaunchedEffect(selected) { if (selected) bringIntoView.bringIntoView() }
+    Box(
+        Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp).bringIntoViewRequester(bringIntoView)
+            .selectable(
+                selected = selected,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        JasmineGlass(
+            shape = discoverCategoryShape,
+            tint = lerp(startColor, Color.Black, shade),
+            gradientEnd = lerp(endColor, Color.Black, shade),
+        ) {
+            Box(
+                Modifier.heightIn(min = 34.dp).widthIn(min = 48.dp).padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label, maxLines = 1,
+                    color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun JasmineRetryButton(label: String, enabled: Boolean = true, onRetry: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+            .semantics { contentDescription = "${label}加载失败，点击重试" }
+            .clickable(interactionSource = null, indication = null, enabled = enabled, role = Role.Button, onClick = onRetry),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            Modifier.heightIn(min = 34.dp).background(colors.surfaceContainerHigh, shape).padding(horizontal = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            JasmineIcon(JasmineGlyph.Refresh, Modifier.size(16.dp), color = colors.onSurfaceVariant)
+            Text(label, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+internal fun JasmineRetryLoading() {
+    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+}
+
+@Composable
+internal fun DiscoverCategorySkeleton() {
+    val colors = MaterialTheme.colorScheme
+    val pulse = rememberInfiniteTransition(label = "Category loading").animateFloat(
+        initialValue = 0.72f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
+        label = "Category opacity",
+    )
+    Row(
+        Modifier.heightIn(min = 48.dp).graphicsLayer { alpha = pulse.value }
+            .semantics { contentDescription = "正在加载分类" },
+        horizontalArrangement = Arrangement.spacedBy(discoverCategorySpacing),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (width in listOf(52, 64, 78, 56)) {
+            JasmineGlass(
+                modifier = Modifier.size(width.dp, 34.dp),
+                shape = discoverCategoryShape,
+                tint = lerp(colors.surface, colors.primary, 0.08f),
+            ) {}
+        }
+    }
+}
+
 @Composable
 internal fun DiscoverSearchButton(onSearch: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(10.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val pressed = interaction.collectIsPressedAsState()
+    val scale = animateFloatAsState(if (pressed.value) 0.96f else 1f, tween(130), label = "Search press")
+    val sweep = remember { Animatable(1f) }
+    LaunchedEffect(interaction) {
+        interaction.interactions.filterIsInstance<PressInteraction.Press>().collectLatest {
+            sweep.snapTo(0f)
+            sweep.animateTo(1f, tween(250))
+        }
+    }
+    val edge = remember { Brush.linearGradient(listOf(Color(0xFFABA1FF), Color(0xFF65D5C9))) }
+    val fill = remember { Brush.linearGradient(listOf(Color(0xFF3B3675), Color(0xFF243853))) }
     Box(
         Modifier.size(48.dp).clip(shape).semantics(mergeDescendants = true) { contentDescription = "搜索" }
-            .clickable(role = Role.Button, onClick = onSearch),
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onSearch),
         contentAlignment = Alignment.Center,
     ) {
         Box(
-            Modifier.size(36.dp).background(colors.surface, shape).border(1.dp, colors.outlineVariant, shape),
+            Modifier.size(36.dp).graphicsLayer { scaleX = scale.value; scaleY = scale.value }
+                .background(fill, shape).border(1.dp, edge, shape).drawWithCache {
+                    val inset = 1.dp.toPx()
+                    val outline = Path().apply {
+                        addRoundRect(RoundRect(
+                            Rect(inset, inset, size.width - inset, size.height - inset),
+                            CornerRadius(10.dp.toPx() - inset),
+                        ))
+                    }
+                    val measure = PathMeasure().apply { setPath(outline, true) }
+                    val segment = Path()
+                    val glow = Stroke(2.dp.toPx(), cap = StrokeCap.Round)
+                    onDrawWithContent {
+                        drawContent()
+                        val progress = sweep.value
+                        if (progress < 1f) {
+                            val start = progress * measure.length
+                            val end = start + measure.length * 0.18f
+                            segment.reset()
+                            measure.getSegment(start, minOf(end, measure.length), segment)
+                            if (end > measure.length) measure.getSegment(0f, end - measure.length, segment)
+                            drawPath(segment, Color(0xFFDBFFF7), alpha = 1f - progress, style = glow)
+                        }
+                    }
+                },
             contentAlignment = Alignment.Center,
         ) {
-            JasmineIcon(JasmineGlyph.Search, Modifier.size(20.dp), color = colors.primary)
+            JasmineIcon(JasmineGlyph.Search, Modifier.size(20.dp), color = Color(0xFFF4F3FF))
         }
     }
 }
@@ -356,24 +704,56 @@ internal fun DetailHeader(title: String, onBack: () -> Unit) {
 }
 
 @Composable
-internal fun BookCover(albumId: Long, gateway: ReaderGateway, modifier: Modifier = Modifier) {
-    val colors = MaterialTheme.colorScheme
-    val image = produceState<Bitmap?>(null, albumId, gateway) {
-        value = null
-        value = try { gateway.cover(albumId) }
-        catch (canceled: CancellationException) { throw canceled }
-        catch (_: Exception) { null }
-    }.value
+internal fun BookCover(
+    albumId: Long, gateway: ReaderGateway, modifier: Modifier = Modifier, fadeIn: Boolean = false,
+    size: IntSize = detailCoverSize, returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
+) {
+    val cached = remember(albumId, gateway, size) { returnedImage ?: gateway.cachedCover(albumId, size) }
+    var image by remember(albumId, gateway, size) { mutableStateOf<Bitmap?>(cached) }
+    var showPlaceholder by remember(albumId, gateway, size) { mutableStateOf(false) }
+    var fading by remember(albumId, gateway, size, fadeIn) { mutableStateOf(false) }
+    val opacity = remember(albumId, gateway, size, fadeIn) { Animatable(0f) }
+    DisposableEffect(onImage, image) {
+        onImage?.invoke(image)
+        onDispose { onImage?.invoke(null) }
+    }
+    LaunchedEffect(albumId, gateway, size, fadeIn) {
+        if (image != null) return@LaunchedEffect
+        try {
+            image = gateway.coverFromDisk(albumId, size)
+            if (image != null) return@LaunchedEffect
+            showPlaceholder = true
+            fading = fadeIn
+            image = gateway.cover(albumId, size)
+        } catch (canceled: CancellationException) {
+            throw canceled
+        } catch (_: Exception) {
+            showPlaceholder = true
+        }
+        if (fading && image != null) {
+            opacity.animateTo(1f, tween(160))
+            fading = false
+        }
+    }
     val shape = RoundedCornerShape(14.dp)
-    if (image == null) {
-        val placeholder = remember(colors.surfaceContainerHigh, colors.primaryContainer) {
-            Brush.linearGradient(listOf(colors.surfaceContainerHigh, colors.primaryContainer))
+    Box(modifier.clip(shape)) {
+        if ((showPlaceholder && image == null) || fading) {
+            Image(
+                bitmap = LocalBookCoverPlaceholder.current.value,
+                contentDescription = null,
+                modifier = Modifier.matchParentSize(),
+                contentScale = ContentScale.Crop,
+            )
         }
-        Box(modifier.background(placeholder, shape), contentAlignment = Alignment.Center) {
-            JasmineIcon(JasmineGlyph.Book, color = colors.primary)
+        image?.let { bitmap ->
+            Image(
+                bitmap.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.matchParentSize()
+                    .then(if (fading) Modifier.graphicsLayer { alpha = opacity.value } else Modifier),
+                contentScale = ContentScale.Crop,
+            )
         }
-    } else {
-        Image(image.asImageBitmap(), contentDescription = null, modifier = modifier.clip(shape), contentScale = ContentScale.Crop)
     }
 }
 

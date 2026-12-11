@@ -1,6 +1,5 @@
 package app.jasmine.nativeclient
 
-import android.widget.Toast
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
@@ -29,7 +28,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -198,13 +196,9 @@ internal fun NetworkDialog(
     var measurements by remember { mutableStateOf(emptyMap<Pair<NetworkRoute, String>, RouteMeasurement?>()) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
-    val context = LocalContext.current
+    val toast = remember { JasmineToastState() }
 
     LaunchedEffect(Unit) { directory = loadDirectory() }
-
-    fun showResult(message: String) {
-        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-    }
 
     fun runOperation(action: suspend () -> Unit) {
         if (busy) return
@@ -215,7 +209,7 @@ internal fun NetworkDialog(
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
-                showResult("操作失败，请重试")
+                toast.show("操作失败，请重试", ToastTone.Failure)
             } finally {
                 busy = false
             }
@@ -274,11 +268,14 @@ internal fun NetworkDialog(
             else best = best.withOrigin(route, fastest.first)
         }
         settings = best
-        showResult(when (unavailable.size) {
-            0 -> "已选优，保存后生效"
-            1 -> "${unavailable.single()}无可用线路，另一组已选优"
-            else -> "两组均无可用线路"
-        })
+        toast.show(
+            when (unavailable.size) {
+                0 -> "已选优，保存后生效"
+                1 -> "${unavailable.single()}无可用线路，另一组已选优"
+                else -> "两组均无可用线路"
+            },
+            if (unavailable.isEmpty()) ToastTone.Success else ToastTone.Failure,
+        )
     }
 
     JasmineDialog(
@@ -286,6 +283,7 @@ internal fun NetworkDialog(
         onDismissRequest = { if (!busy) onClose() },
         scrollable = true,
         frosted = true,
+        toast = toast,
         actions = {
             TextButton(enabled = !busy, onClick = onClose) { Text("关闭") }
             Button(enabled = !busy, onClick = { runOperation { onSave(settings) } }) { Text("保存") }
@@ -392,13 +390,13 @@ internal fun NetworkDialog(
                     val summary = listOf("API" to result.api, "图源" to result.images).joinToString(" · ") { (name, hosts) ->
                         if (hosts.isEmpty()) "${name}更新失败" else "${name}已更新 ${hosts.size} 条"
                     }
-                    showResult(summary)
+                    toast.show(summary, if (result.api.isEmpty() || result.images.isEmpty()) ToastTone.Failure else ToastTone.Success)
                 }
             }) { Text("更新分流") }
             TextButton(enabled = !busy, colors = actionColors, onClick = {
                 runOperation {
                     clearCache()
-                    showResult("已清理阅读缓存")
+                    toast.show("已清理阅读缓存", ToastTone.Success)
                 }
             }) { Text("清理阅读缓存") }
         }

@@ -2,6 +2,7 @@ use crate::reader::{
     AccountSession, CatalogFilter, Chapter, DEFAULT_API, DEFAULT_IMAGES, DiscussionSession,
     FolderMutation, ReaderClient, ReaderError, RouteKind,
 };
+use crate::reader::api_timing::RequestTiming;
 use jni::JNIEnv;
 use jni::objects::{JObject, JString};
 use jni::sys::jstring;
@@ -19,6 +20,45 @@ struct ActiveClient {
 }
 
 static CLIENT: Mutex<Option<ActiveClient>> = Mutex::new(None);
+
+enum DispatchError {
+    Message(String),
+    Api(ReaderError),
+}
+
+impl From<String> for DispatchError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for DispatchError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl DispatchError {
+    fn into_json(self) -> Value {
+        match self {
+            Self::Message(message) => json!({"error": message}),
+            Self::Api(error) => {
+                let failure = match &error {
+                    ReaderError::Network(source) if source.is_timeout() => json!({"kind": "timeout"}),
+                    ReaderError::ResponseTimeout => json!({"kind": "timeout"}),
+                    ReaderError::Network(source) if source.is_connect() => json!({"kind": "connection"}),
+                    ReaderError::Network(_) | ReaderError::ResponseBody(_) => json!({"kind": "network"}),
+                    ReaderError::Http(status) => json!({"kind": "http", "code": status}),
+                    ReaderError::RateLimited(after) => json!({"kind": "http", "code": 429, "retry_after": after}),
+                    ReaderError::Service(code) => json!({"kind": "service", "code": code}),
+                    ReaderError::Response | ReaderError::ResponseTooLarge => json!({"kind": "response"}),
+                    _ => json!({"kind": "other"}),
+                };
+                json!({"error": error.to_string(), "api_failure": failure})
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Request {
@@ -93,11 +133,7 @@ enum Operation {
     },
 }
 
-fn dispatch(input: &str) -> Result<Value, String> {
-    if input.len() > 1024 * 1024 {
-        return Err("request too large".into());
-    }
-    let request: Request = serde_json::from_str(input).map_err(|_| "invalid request")?;
+fn dispatch(request: Request) -> Result<Value, DispatchError> {
     let api = request.api.as_deref().unwrap_or(DEFAULT_API);
     let images = request.images.as_deref().unwrap_or(DEFAULT_IMAGES);
     // Route checks can target a different origin and must never use the account cookie jar.
@@ -189,7 +225,7 @@ fn dispatch(input: &str) -> Result<Value, String> {
         }
         Operation::CatalogDirectory => Ok(client
             .catalog_directory()
-            .map_err(|error| error.to_string())?),
+            .map_err(DispatchError::Api)?),
         Operation::Comments { album, page } => Ok(client
             .comments(album, page)
             .map_err(|error| error.to_string())?),
@@ -210,6 +246,7 @@ fn dispatch(input: &str) -> Result<Value, String> {
             order,
         } => {
             let favorites = matches!(&filter, CatalogFilter::Favorites { .. });
+            let measured = matches!(&filter, CatalogFilter::Browse { .. } | CatalogFilter::Search { .. });
             serde_json::to_value(client.catalog(filter, page, &order).map_err(|error| {
                 if favorites
                     && matches!(
@@ -217,14 +254,16 @@ fn dispatch(input: &str) -> Result<Value, String> {
                         ReaderError::Authentication | ReaderError::Http(401) | ReaderError::Service(401)
                     )
                 {
-                    "favorite_login_required".to_owned()
+                    "favorite_login_required".into()
+                } else if measured {
+                    DispatchError::Api(error)
                 } else {
-                    error.to_string()
+                    error.to_string().into()
                 }
             })?)
         }
         Operation::Album { id } => {
-            serde_json::to_value(client.album(id).map_err(|error| error.to_string())?)
+            serde_json::to_value(client.album(id).map_err(DispatchError::Api)?)
         }
         Operation::Cover { id, cache } => Ok(
             json!({"path": client.cover(id, Path::new(&cache)).map_err(|error| error.to_string())?}),
@@ -235,7 +274,7 @@ fn dispatch(input: &str) -> Result<Value, String> {
         Operation::Chapter { album, chapter } => serde_json::to_value(
             client
                 .chapter(album, chapter)
-                .map_err(|error| error.to_string())?,
+                .map_err(DispatchError::Api)?,
         ),
         Operation::Page {
             chapter,
@@ -250,6 +289,28 @@ fn dispatch(input: &str) -> Result<Value, String> {
     response.map_err(|_| "invalid reader response".into())
 }
 
+fn response_for(input: &str) -> Value {
+    if input.len() > 1024 * 1024 {
+        return json!({"error": "request too large"});
+    }
+    let Ok(request) = serde_json::from_str::<Request>(input) else {
+        return json!({"error": "invalid request"});
+    };
+    let timing = matches!(&request.operation,
+        Operation::CatalogDirectory | Operation::Album { .. } | Operation::Chapter { .. } |
+        Operation::Catalog { filter: CatalogFilter::Browse { .. } | CatalogFilter::Search { .. }, .. }
+    ).then(RequestTiming::start);
+    let mut response = match dispatch(request) {
+        Ok(value) => json!({"data": value}),
+        Err(error) => error.into_json(),
+    };
+    if let Some(timing) = timing {
+        let (rust, http) = timing.elapsed();
+        response["timing"] = json!({"rust_ms": rust.as_millis(), "http_ms": http.as_millis()});
+    }
+    response
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_request(
     mut env: JNIEnv,
@@ -262,11 +323,8 @@ pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_request(
     else {
         return std::ptr::null_mut();
     };
-    let response = match std::panic::catch_unwind(|| dispatch(&input)) {
-        Ok(Ok(value)) => json!({"data": value}),
-        Ok(Err(error)) => json!({"error": error}),
-        Err(_) => json!({"error": "reader unavailable"}),
-    };
+    let response = std::panic::catch_unwind(|| response_for(&input))
+        .unwrap_or_else(|_| json!({"error": "reader unavailable"}));
     env.new_string(response.to_string())
         .map(JString::into_raw)
         .unwrap_or(std::ptr::null_mut())

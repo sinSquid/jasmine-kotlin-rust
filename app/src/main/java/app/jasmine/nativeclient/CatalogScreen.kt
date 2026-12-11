@@ -1,5 +1,12 @@
 package app.jasmine.nativeclient
 
+import android.graphics.Bitmap
+import android.os.SystemClock
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
@@ -7,11 +14,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -20,7 +32,6 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -29,24 +40,40 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 import org.json.JSONObject
 import androidx.compose.runtime.LaunchedEffect
 
@@ -80,6 +107,7 @@ internal sealed interface CatalogQuery {
 
 internal class CatalogState(private val gateway: ReaderGateway, private val scope: CoroutineScope,
     initialQuery: CatalogQuery = CatalogQuery.Browse(),
+    private val onError: (String) -> Unit = {},
     private val onSearch: suspend (CatalogQuery.Search) -> Unit) {
     var query by mutableStateOf(initialQuery)
         private set
@@ -89,7 +117,8 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         private set
     var directoryFailed by mutableStateOf(false)
         private set
-    private var directoryLoading = false
+    var directoryLoading by mutableStateOf(false)
+        private set
     val gridState = LazyGridState()
     private val loadedItems = mutableStateListOf<CatalogItem>()
     private val loadedIds = mutableSetOf<Long>()
@@ -108,17 +137,22 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     private var received = 0L
     private var generation = 0
     private var job: Job? = null
+    private val inFlightBrowse = mutableMapOf<Pair<CatalogQuery.Browse, Int>, Deferred<Result<CatalogPage>>>()
+    private var nextScrollFetchAt = 0L
+    private var directoryLoadedAt: Long? = null
 
-    suspend fun weeklyOptions() = gateway.weekly()
+    val weekly by lazy { DiscoverWeeklyState(gateway, scope) }
 
     fun refreshDirectory() {
         if (directoryLoading) return
+        if (directoryLoadedAt?.let { SystemClock.elapsedRealtime() - it < 5 * 60_000L } == true) return
         directoryLoading = true
         directoryFailed = false
         scope.launch {
             try {
                 val loaded = gateway.catalogDirectory()
                 directory = loaded
+                directoryLoadedAt = SystemClock.elapsedRealtime()
                 val fallback = loaded.categories.firstOrNull()?.first
                 if (fallback != null && loaded.categories.none { it.first == browseQuery.category }) {
                     val next = browseQuery.copy(category = fallback)
@@ -128,7 +162,10 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
-                directoryFailed = true
+                if (directory == null) {
+                    directoryFailed = true
+                    onError("分类加载失败")
+                }
             } finally {
                 directoryLoading = false
             }
@@ -141,6 +178,8 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     }
 
     fun submit(filter: CatalogQuery) {
+        if (filter is CatalogQuery.Browse && filter == query && loading && page == 1) return
+        gateway.releaseCovers(gateway.returnedCovers(this))
         generation++
         job?.cancel()
         query = filter
@@ -150,22 +189,54 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         loadedIds.clear()
         page = 1
         received = 0
+        nextScrollFetchAt = 0L
         hasMore = true
         loading = false
         fetch()
     }
 
-    fun fetch() {
+    private suspend fun browsePage(request: CatalogQuery.Browse, page: Int): CatalogPage {
+        val key = request to page
+        val call = inFlightBrowse.getOrPut(key) {
+            scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    Result.success(gateway.catalog(request, page))
+                } catch (canceled: CancellationException) {
+                    throw canceled
+                } catch (error: Exception) {
+                    Result.failure(error)
+                } finally {
+                    inFlightBrowse.remove(key)
+                }
+            }
+        }
+        return call.await().getOrThrow()
+    }
+
+    private suspend fun fetchPage(request: CatalogQuery, page: Int): CatalogPage {
+        if (request !is CatalogQuery.Browse) return gateway.catalog(request, page)
+        return try {
+            browsePage(request, page)
+        } catch (failure: ApiFailure) {
+            if (!failure.retryable) throw failure
+            delay(Random.nextLong(700, 1_201))
+            browsePage(request, page)
+        }
+    }
+
+    fun fetch(fromScroll: Boolean = false) {
         if (loading || !hasMore) return
         val requestGeneration = generation
         val request = query
         val requestedPage = page
+        if (fromScroll && request is CatalogQuery.Browse &&
+            (SystemClock.elapsedRealtime() < nextScrollFetchAt || gateway.browseOnCooldown())) return
         loading = true
         failed = false
         loginRequired = false
         job = scope.launch {
             try {
-                val result = gateway.catalog(request, requestedPage)
+                val result = fetchPage(request, requestedPage)
                 if (generation != requestGeneration) return@launch
                 val newItems = result.items.filter { loadedIds.add(it.id) }
                 loadedItems.addAll(newItems)
@@ -175,6 +246,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 hasMore = result.items.isNotEmpty() && hasNewItems &&
                     (result.total == null || received < result.total)
                 page++
+                nextScrollFetchAt = 0L
                 if (requestedPage == 1 && request is CatalogQuery.Search) onSearch(request)
             } catch (canceled: CancellationException) {
                 throw canceled
@@ -183,8 +255,13 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                     loginRequired = true
                     failed = true
                 }
-            } catch (_: Exception) {
-                if (generation == requestGeneration) failed = true
+            } catch (error: Exception) {
+                if (generation == requestGeneration) {
+                    failed = true
+                    val failure = (error as? ApiFailure).takeIf { request is CatalogQuery.Browse }
+                    if (failure?.retryable == true) nextScrollFetchAt = SystemClock.elapsedRealtime() + 2_000L
+                    onError(failure?.userMessage ?: "列表加载失败")
+                }
             } finally {
                 if (generation == requestGeneration) loading = false
             }
@@ -197,17 +274,157 @@ private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周
 
 @Composable
 internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen: Boolean,
-    onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, onOpen: (Long) -> Unit) {
-    var showWeek by remember { mutableStateOf(state.query is CatalogQuery.Weekly) }
-    var weekOptions by remember { mutableStateOf<JSONObject?>(null) }
-    var weeklyError by remember { mutableStateOf(false) }
-    var weekAttempt by remember { mutableStateOf(0) }
+    onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp,
+    onOpen: (Long, () -> Unit) -> Unit) {
+    val weeklyControls = if (onSearch != null) state.weekly else null
+    var filterMenu by remember(state) { mutableStateOf<JasmineGlyph?>(null) }
     var manageFolders by remember { mutableStateOf(false) }
     if (manageFolders) FavoriteFolderManager(state.folders, { manageFolders = false }, state::manageFolder)
     val search = state.query as? CatalogQuery.Search
     val browse = state.browseQuery
     val favorites = state.query as? CatalogQuery.Favorites
-    val autoLoad = onSearch != null
+    val weeklyVisibility = remember(state) { MutableTransitionState(false) }
+    weeklyVisibility.targetState = weeklyControls?.isOpen == true
+    val showWeekly = !weeklyVisibility.isIdle || weeklyVisibility.currentState
+    if (weeklyControls != null && showWeekly) {
+        DiscoverWeeklyPanel(weeklyControls, weeklyVisibility, gateway, canOpen, onOpen)
+    }
+
+    val blurBackdrop = canBlurBackdrop && (showWeekly || filterMenu != null)
+    Column(if (blurBackdrop) Modifier.blur(12.dp) else Modifier) {
+        if (favorites == null && onSearch != null) {
+            val categoryScroll = rememberScrollState()
+            val background = MaterialTheme.colorScheme.background
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                    .padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
+                // The search icon's 48 dp target adds 6 dp around its visible button.
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Crossfade(
+                    targetState = state.directory == null && !state.directoryFailed,
+                    animationSpec = tween(150),
+                    modifier = Modifier.weight(1f).drawWithCache {
+                        val fadeWidth = 14.dp.toPx().coerceAtMost(size.width)
+                        val rtl = layoutDirection == LayoutDirection.Rtl
+                        val left = if (rtl) 0f else size.width - fadeWidth
+                        val right = left + fadeWidth
+                        val tint = background.copy(alpha = 0.93f)
+                        val clear = background.copy(alpha = 0f)
+                        val fade = Brush.horizontalGradient(
+                            colors = if (rtl) listOf(tint, clear) else listOf(clear, tint),
+                            startX = left,
+                            endX = right,
+                        )
+                        onDrawWithContent {
+                            drawContent()
+                            if (categoryScroll.canScrollForward && fadeWidth > 0f) {
+                                drawRect(fade, Offset(left, 0f), Size(fadeWidth, size.height))
+                            }
+                        }
+                    },
+                    label = "Category loading",
+                ) { loading ->
+                    if (loading) {
+                        DiscoverCategorySkeleton()
+                    } else if (state.directoryFailed && state.directory?.categories.isNullOrEmpty()) {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                            JasmineRetryButton("分类", onRetry = state::refreshDirectory)
+                        }
+                    } else {
+                        Row(
+                            Modifier.heightIn(min = 48.dp).horizontalScroll(categoryScroll).selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(discoverCategorySpacing),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            for ((value, title) in state.directory?.categories.orEmpty()) {
+                                key(value) {
+                                    val selected = state.query is CatalogQuery.Browse && browse.category == value
+                                    DiscoverCategoryTab(categoryId = value, label = title, selected = selected, onClick = {
+                                        if (!selected) {
+                                            state.submit(browse.copy(category = value))
+                                        }
+                                    })
+                                }
+                            }
+                            if (state.directoryFailed) {
+                                JasmineRetryButton("分类", onRetry = state::refreshDirectory)
+                            } else if (state.directoryLoading && !state.directory?.categories.isNullOrEmpty()) {
+                                Box(Modifier.heightIn(min = 48.dp).widthIn(min = 60.dp), contentAlignment = Alignment.Center) {
+                                    JasmineRetryLoading()
+                                }
+                            } else if (state.directory?.categories.isNullOrEmpty()) {
+                                Text("暂无分类")
+                            }
+                        }
+                    }
+                }
+                DiscoverSearchButton(onSearch)
+            }
+            HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        if (favorites != null) {
+            val options = (listOf(0L to "全部收藏") + state.folders).distinctBy { it.first }
+            Row(Modifier.padding(horizontal = 12.dp)) {
+                CatalogMenu(options, favorites.folder) { state.submit(favorites.copy(folder = it)) }
+                TextButton(onClick = { manageFolders = true }) { Text("管理收藏夹") }
+            }
+        } else if (search != null) {
+            TextButton(onClick = { state.submit(browse) }) { Text("清除搜索 · ${search.query}") }
+        } else {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = jasmineGutter - 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DiscoverFilterMenu(
+                    JasmineGlyph.CalendarTime, "时间范围", periods, browse.period,
+                    expanded = filterMenu == JasmineGlyph.CalendarTime,
+                    onOpen = { filterMenu = JasmineGlyph.CalendarTime },
+                    onDismiss = { filterMenu = null },
+                ) { state.submit(browse.copy(period = it)) }
+                if (browse.period == "a") {
+                    DiscoverFilterMenu(
+                        JasmineGlyph.SortOrder, "排序方式", catalogOrders, browse.order,
+                        expanded = filterMenu == JasmineGlyph.SortOrder,
+                        onOpen = { filterMenu = JasmineGlyph.SortOrder },
+                        onDismiss = { filterMenu = null },
+                    ) { state.submit(browse.copy(order = it)) }
+                }
+                Spacer(Modifier.weight(1f))
+                if (weeklyControls != null) {
+                    DiscoverControlIcon(JasmineGlyph.Star, "每周必看", onClick = weeklyControls::open)
+                }
+            }
+        }
+
+        CatalogGrid(
+            state, gateway, canOpen,
+            columns = if (onSearch != null) GridCells.Fixed(4) else GridCells.Adaptive(128.dp),
+            autoLoad = onSearch != null, modifier = Modifier.weight(1f),
+            onReauthenticate = onReauthenticate, bottomPadding = bottomPadding, onOpen = onOpen,
+        )
+    }
+}
+
+@Composable
+internal fun CatalogGrid(
+    state: CatalogState, gateway: ReaderGateway, canOpen: Boolean, columns: GridCells,
+    autoLoad: Boolean, modifier: Modifier = Modifier, horizontalPadding: Dp = jasmineGutter,
+    onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp, onOpen: (Long, () -> Unit) -> Unit,
+) {
+    val empty = state.items.isEmpty()
+    val weekly = state.query is CatalogQuery.Weekly
+    val listingAlpha = animateFloatAsState(if (empty) 0f else 1f, tween(150), label = "Catalog reveal")
+    if (empty) {
+        Box(modifier.fillMaxWidth().fillMaxHeight().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
+            CatalogLoadStatus(state, onReauthenticate)
+        }
+        return
+    }
+    val boundCovers = remember(state, state.query) { mutableMapOf<Long, Bitmap>() }
+    val returned = remember(state, state.query) { gateway.returnedCovers(state) }
     val pagingScroll = remember(state, state.query) {
         object : NestedScrollConnection {
             private var scrolledForward = false
@@ -222,158 +439,106 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
                 val shouldCheck = scrolledForward
                 scrolledForward = false
-                if (shouldCheck && state.items.isNotEmpty() && !state.failed) {
+                if (shouldCheck && state.items.isNotEmpty()) {
                     val lastVisible = state.gridState.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index }
-                    if (lastVisible != null && lastVisible >= state.items.size - 8) state.fetch()
+                    if (lastVisible != null && lastVisible >= state.items.size - 8 && !(weekly && state.failed)) {
+                        state.fetch(fromScroll = true)
+                    }
                 }
                 return Velocity.Zero
             }
         }
     }
-    LaunchedEffect(state.query) { if (state.query !is CatalogQuery.Weekly) showWeek = false }
-    LaunchedEffect(showWeek, weekAttempt) {
-        if (showWeek && weekOptions == null) {
-            weeklyError = false
-            try { weekOptions = state.weeklyOptions() }
-            catch (canceled: CancellationException) { throw canceled }
-            catch (_: Exception) { weeklyError = true }
-        }
-    }
-    val weeklyCategory = weekOptions?.let { weekPairs(it, "categories", "time") }.orEmpty()
-    val weeklyTopics = weekOptions?.let { weekPairs(it, "type", "title") }.orEmpty()
-    LaunchedEffect(showWeek, weekOptions, state.query) {
-        if (showWeek && state.query is CatalogQuery.Browse && weeklyCategory.isNotEmpty() && weeklyTopics.isNotEmpty()) {
-            state.submit(CatalogQuery.Weekly(weeklyCategory.first().first, weeklyTopics.last().first))
-        }
-    }
-
-    Column {
-        if (favorites == null && onSearch != null) {
-            Row(
-                Modifier.fillMaxWidth().padding(end = jasmineGutter - 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    Modifier.weight(1f).horizontalScroll(rememberScrollState())
-                        .selectableGroup().padding(start = jasmineGutter - 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    for ((value, title) in state.directory?.categories.orEmpty()) {
-                        JasmineTab(
-                            label = title, selected = !showWeek && search == null && browse.category == value,
-                            onClick = {
-                                showWeek = false
-                                state.submit(browse.copy(category = value))
-                            },
-                        )
+    // The visible cards have taken their bitmap references by the first completed layout.
+    val gridModifier = modifier.fillMaxWidth().graphicsLayer { alpha = listingAlpha.value }
+        .onGloballyPositioned { if (returned?.images?.isNotEmpty() == true) gateway.releaseCovers(returned) }
+    LazyVerticalGrid(
+        columns = columns,
+        state = state.gridState,
+        modifier = if (autoLoad) gridModifier.nestedScroll(pagingScroll) else gridModifier,
+        contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding, top = 4.dp, bottom = 18.dp + bottomPadding),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        items(state.items, key = CatalogItem::id, contentType = { "cover" }) { item ->
+            Card(onClick = {
+                onOpen(item.id) {
+                    val visibleCovers = mutableMapOf<Long, Bitmap>()
+                    for (visible in state.gridState.layoutInfo.visibleItemsInfo) {
+                        val id = visible.key as? Long ?: continue
+                        boundCovers[id]?.let { visibleCovers[id] = it }
                     }
-                    if (state.directoryFailed) {
-                        TextButton(onClick = state::refreshDirectory) { Text("分类加载失败，重试") }
-                    } else if (state.directory == null) {
-                        Text("正在加载分类…", Modifier.padding(start = 10.dp))
-                    } else if (state.directory?.categories.isNullOrEmpty()) {
-                        Text("暂无分类", Modifier.padding(start = 10.dp))
-                    }
+                    gateway.retainCovers(state, visibleCovers)
                 }
-                DiscoverSearchButton(onSearch)
-            }
-            HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
-        }
-
-        if (showWeek && state.query !is CatalogQuery.Search && favorites == null) {
-            val weekly = state.query as? CatalogQuery.Weekly
-            if (weekly == null || weeklyCategory.isEmpty() || weeklyTopics.isEmpty()) {
-                if (weeklyError) TextButton(onClick = { weekAttempt++ }) { Text("专题加载失败，重试") }
-                else if (weekOptions == null) CircularProgressIndicator(Modifier.padding(16.dp))
-                else if (weeklyCategory.isEmpty() || weeklyTopics.isEmpty()) Text("暂无专题")
-                return@Column
-            }
-            Row(Modifier.padding(horizontal = 12.dp)) {
-                CatalogMenu(weeklyCategory, weekly.category) { state.submit(weekly.copy(category = it)) }
-                CatalogMenu(weeklyTopics, weekly.topic) { state.submit(weekly.copy(topic = it)) }
-            }
-        } else if (favorites != null) {
-            val options = (listOf(0L to "全部收藏") + state.folders).distinctBy { it.first }
-            Row(Modifier.padding(horizontal = 12.dp)) {
-                CatalogMenu(options, favorites.folder) { state.submit(favorites.copy(folder = it)) }
-                TextButton(onClick = { manageFolders = true }) { Text("管理收藏夹") }
-            }
-        } else if (search != null) {
-            TextButton(onClick = { showWeek = false; state.submit(browse) }) { Text("清除搜索 · ${search.query}") }
-        } else {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                    .padding(horizontal = jasmineGutter - 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CatalogMenu(periods, browse.period) { state.submit(browse.copy(period = it)) }
-                if (browse.period == "a") CatalogMenu(catalogOrders, browse.order) { state.submit(browse.copy(order = it)) }
-                TextButton(onClick = {
-                    showWeek = true
-                    if (weeklyCategory.isNotEmpty() && weeklyTopics.isNotEmpty()) {
-                        state.submit(CatalogQuery.Weekly(weeklyCategory.first().first, weeklyTopics.last().first))
-                    }
-                }) { Text("每周必看") }
-            }
-        }
-
-        val gridModifier = Modifier.weight(1f).fillMaxWidth()
-        LazyVerticalGrid(
-            columns = if (onSearch != null) GridCells.Fixed(4) else GridCells.Adaptive(128.dp),
-            state = state.gridState,
-            modifier = if (autoLoad) gridModifier.nestedScroll(pagingScroll) else gridModifier,
-            contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 4.dp, bottom = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            items(state.items, key = CatalogItem::id, contentType = { "cover" }) { item ->
-                Card(onClick = { onOpen(item.id) }, enabled = canOpen, shape = RoundedCornerShape(9.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background)) {
-                    BookCover(item.id, gateway, Modifier.fillMaxWidth().aspectRatio(0.79f))
-                    Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(item.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (item.author.isNotBlank()) Text(item.author, style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-            if (state.loading || state.failed || state.items.isEmpty() || (!autoLoad && state.hasMore)) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Box(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(12.dp), contentAlignment = Alignment.Center) {
-                        when {
-                            state.loading -> CircularProgressIndicator()
-                            state.loginRequired && onReauthenticate != null -> {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("收藏需要重新登录", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    TextButton(onClick = onReauthenticate) { Text("重新登录") }
-                                }
-                            }
-                            state.failed -> TextButton(onClick = state::fetch) { Text("列表加载失败，重试") }
-                            state.items.isEmpty() -> Text("暂无结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            else -> TextButton(onClick = state::fetch) { Text("加载下一页") }
+            }, enabled = canOpen, shape = RoundedCornerShape(9.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background)) {
+                BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
+                    val onImage: (Bitmap?) -> Unit = remember(state, state.query, item.id) {
+                        { bitmap ->
+                            if (bitmap == null) boundCovers.remove(item.id)
+                            else boundCovers[item.id] = bitmap
                         }
                     }
+                    BookCover(
+                        item.id, gateway, Modifier.matchParentSize(), fadeIn = true,
+                        size = IntSize(constraints.maxWidth, constraints.maxHeight),
+                        returnedImage = returned?.images?.get(item.id), onImage = onImage,
+                    )
+                }
+                Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(item.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (item.author.isNotBlank()) Text(item.author, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        val retryFooter = state.failed && (!autoLoad || weekly)
+        if (state.loading || state.hasMore || retryFooter) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Box(Modifier.fillMaxWidth().heightIn(min = 60.dp), contentAlignment = Alignment.Center) {
+                    if (state.loading || !autoLoad || retryFooter) CatalogLoadStatus(state, onReauthenticate)
                 }
             }
         }
     }
-}
-
-private fun weekPairs(data: JSONObject, key: String, label: String): List<Pair<String, String>> {
-    val items = data.optJSONArray(key) ?: return emptyList()
-    return List(items.length()) { index ->
-        items.getJSONObject(index).let { it.getString("id") to it.optString(label, it.getString("id")) }
-    }.distinctBy { it.first }
 }
 
 @Composable
-internal fun <T> CatalogMenu(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
+private fun CatalogLoadStatus(state: CatalogState, onReauthenticate: (() -> Unit)?) {
+    when {
+        state.loading -> JasmineRetryLoading()
+        state.loginRequired && onReauthenticate != null -> {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("收藏需要重新登录", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = onReauthenticate) { Text("重新登录") }
+            }
+        }
+        state.failed -> JasmineRetryButton("列表", onRetry = { state.fetch() })
+        state.items.isEmpty() -> Text("暂无结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else -> TextButton(onClick = { state.fetch() }) { Text("加载下一页") }
+    }
+}
+
+@Composable
+internal fun <T> CatalogMenu(options: List<Pair<T, String>>, selected: T, compact: Boolean = false, onSelect: (T) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
+    val label = (options.firstOrNull { it.first == selected } ?: options.first()).second
     Box {
-        TextButton(onClick = { expanded = true }) { Text((options.firstOrNull { it.first == selected } ?: options.first()).second) }
+        if (compact) {
+            Text(
+                label,
+                Modifier.heightIn(min = 48.dp)
+                    .clickable(interactionSource = null, indication = null, role = Role.Button) { expanded = true }
+                    .padding(horizontal = 12.dp)
+                    .wrapContentHeight(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            TextButton(onClick = { expanded = true }) { Text(label) }
+        }
         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
             for ((value, label) in options) {
                 DropdownMenuItem(text = { Text(label) }, onClick = {

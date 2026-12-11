@@ -25,6 +25,51 @@ const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 mod routes;
 pub use routes::{DEFAULT_API, DEFAULT_IMAGES, RouteKind};
 
+#[cfg(target_os = "android")]
+pub(crate) mod api_timing {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    // The JNI dispatch and reqwest blocking calls run on the same caller thread.
+    thread_local! { static HTTP_TIME: Cell<Option<Duration>> = const { Cell::new(None) }; }
+
+    pub(crate) struct RequestTiming(Instant);
+
+    impl RequestTiming {
+        pub(crate) fn start() -> Self {
+            HTTP_TIME.set(Some(Duration::ZERO));
+            Self(Instant::now())
+        }
+
+        pub(crate) fn elapsed(&self) -> (Duration, Duration) {
+            (self.0.elapsed(), HTTP_TIME.get().unwrap_or_default())
+        }
+    }
+
+    impl Drop for RequestTiming {
+        fn drop(&mut self) {
+            HTTP_TIME.set(None);
+        }
+    }
+
+    pub(super) fn measure_http<T>(action: impl FnOnce() -> T) -> T {
+        let started = HTTP_TIME.get().map(|_| Instant::now());
+        let result = action();
+        if let Some(started) = started {
+            HTTP_TIME.set(HTTP_TIME.get().map(|total| total + started.elapsed()));
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "android")]
+use api_timing::measure_http;
+
+#[cfg(not(target_os = "android"))]
+fn measure_http<T>(action: impl FnOnce() -> T) -> T {
+    action()
+}
+
 #[derive(Debug, Error)]
 pub enum ReaderError {
     #[error("invalid server URL or proxy configuration")]
@@ -35,6 +80,12 @@ pub enum ReaderError {
     Network(#[from] reqwest::Error),
     #[error("server returned HTTP status {0}")]
     Http(u16),
+    #[error("server returned HTTP status 429")]
+    RateLimited(Option<String>),
+    #[error("network request timed out")]
+    ResponseTimeout,
+    #[error("network response could not be read")]
+    ResponseBody(#[source] io::Error),
     #[error("service returned status {0}")]
     Service(u64),
     #[error("invalid service response")]
@@ -823,7 +874,8 @@ impl ReaderClient {
             .join(endpoint)
             .map_err(|_| ReaderError::Configuration)?;
         let (request, timestamp) = self.signed_request(url, content, form)?;
-        Ok((request.query(query).send()?, timestamp))
+        let request = request.query(query);
+        Ok((measure_http(|| request.send())?, timestamp))
     }
 
     fn signed_request(
@@ -902,6 +954,15 @@ fn read_discussion_body(response: Response) -> Result<Vec<u8>, ReaderError> {
 }
 
 fn read_body(response: Response, limit: u64) -> Result<Vec<u8>, ReaderError> {
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.len() <= 128)
+            .map(str::to_owned);
+        return Err(ReaderError::RateLimited(retry_after));
+    }
     if !response.status().is_success() {
         return Err(ReaderError::Http(response.status().as_u16()));
     }
@@ -912,7 +973,18 @@ fn read_body(response: Response, limit: u64) -> Result<Vec<u8>, ReaderError> {
         return Err(ReaderError::ResponseTooLarge);
     }
     let mut bytes = Vec::new();
-    response.take(limit + 1).read_to_end(&mut bytes)?;
+    measure_http(|| response.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|error| {
+            let timed_out = error.kind() == io::ErrorKind::TimedOut
+                || error.get_ref()
+                    .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                    .is_some_and(reqwest::Error::is_timeout);
+            if timed_out {
+                ReaderError::ResponseTimeout
+            } else {
+                ReaderError::ResponseBody(error)
+            }
+        })?;
     if bytes.len() as u64 > limit {
         return Err(ReaderError::ResponseTooLarge);
     }

@@ -8,22 +8,26 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.KeyEvent
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -33,8 +37,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -43,9 +49,15 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -72,8 +84,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -81,14 +98,19 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -97,12 +119,14 @@ import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 class MainActivity : ComponentActivity() {
     private val volume = MutableSharedFlow<Int>(extraBufferCapacity = 2)
@@ -186,9 +210,10 @@ class MainActivity : ComponentActivity() {
                         val reader = remember(saved, account) { gateway(saved, account) }
                         val downloads = remember(saved) { OfflineDownloads(this, offlineStore, saved, fixtureApi, fixtureImages) }
                         key(reader) {
+                            DisposableEffect(reader) { onDispose { reader.releaseCovers() } }
                             ReaderScreen(reader, progress, offlineStore, downloads, display, volume,
                                 setVolumeReads = { volumeReads = it }, onReadingChanged = { readerVisible = it },
-                                modifier = Modifier.padding(insets), account = account, preferences = preferences, lifecycle = lifecycle,
+                                insets = insets, account = account, preferences = preferences, lifecycle = lifecycle,
                                 settingsDialogOpen = showNetwork || showAccount || showDisplay,
                                 onNetworkSettings = { showNetwork = true },
                                 onAccount = { reauthenticateFavorites = false; showAccount = true },
@@ -254,12 +279,13 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offlineStore: OfflineStore, downloads: OfflineDownloads,
     display: DisplaySettings, volume: SharedFlow<Int>, setVolumeReads: (Boolean) -> Unit,
-    onReadingChanged: (Boolean) -> Unit, modifier: Modifier, account: AccountSession?, preferences: PrivatePreferences,
+    onReadingChanged: (Boolean) -> Unit, insets: PaddingValues, account: AccountSession?, preferences: PrivatePreferences,
     lifecycle: Lifecycle, settingsDialogOpen: Boolean, onNetworkSettings: () -> Unit,
     onAccount: () -> Unit, onReauthenticateFavorites: () -> Unit, reopenFavorites: Boolean,
     onFavoritesReopened: () -> Unit, onDisplaySettings: () -> Unit) {
     var album by remember { mutableStateOf<Album?>(null) }
     var chapter by remember { mutableStateOf<Chapter?>(null) }
+    var preparedFirstPage by remember { mutableStateOf<Pair<Any, ReaderPage>?>(null) }
     var chapterId by remember { mutableLongStateOf(0) }
     var startPage by remember { mutableIntStateOf(0) }
     var recent by remember { mutableStateOf<ReadingPosition?>(null) }
@@ -268,12 +294,10 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var job by remember { mutableStateOf<Job?>(null) }
     var busy by remember { mutableStateOf(false) }
     var showBusy by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
     var tab by remember { mutableStateOf(if (reopenFavorites) MainTab.Library else MainTab.Discover) }
     val checkIn = rememberDailyCheckIn(gateway, account, preferences, lifecycle, tab == MainTab.Settings)
     var showFavorites by remember { mutableStateOf(reopenFavorites) }
     var offline by remember { mutableStateOf<Pair<DownloadEntry, OfflineChapter>?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var moveFolders by remember { mutableStateOf<Pair<Long, List<Pair<Long, String>>>?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
     var postingComment by remember { mutableStateOf(false) }
@@ -284,11 +308,15 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         onDispose { setVolumeReads(false) }
     }
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
+    val toast = remember { JasmineToastState() }
     val catalog = remember(gateway, scope) {
-        CatalogState(gateway, scope) { search -> progress.searched(account?.uid, search) }
+        CatalogState(gateway, scope, onError = { toast.show(it, ToastTone.Failure) }) { search ->
+            progress.searched(account?.uid, search)
+        }
     }
-    val favorites = remember(gateway, scope) { CatalogState(gateway, scope, CatalogQuery.Favorites()) {} }
+    val favorites = remember(gateway, scope) {
+        CatalogState(gateway, scope, CatalogQuery.Favorites(), onError = { toast.show(it, ToastTone.Failure) }) {}
+    }
     LaunchedEffect(favorites) {
         if (showFavorites) {
             favorites.fetch()
@@ -303,6 +331,10 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         if (chapter == null && offline == null && tab == MainTab.Library) recent = try {
             progress.recent(account?.uid)
         } catch (_: SQLiteException) { null }
+    }
+    LaunchedEffect(chapter, offline) {
+        val prepared = preparedFirstPage
+        if (prepared != null && prepared.first !== (offline?.second ?: chapter)) preparedFirstPage = null
     }
     LaunchedEffect(album?.id, chapter, offline, account?.uid) {
         val currentAlbum = album
@@ -323,8 +355,6 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     fun load(onFailure: (() -> Unit)? = null, action: suspend () -> Unit) {
         val previous = job
         if (previous?.isActive == true) return
-        failed = false
-        notice = null
         busy = true
         job = scope.launch {
             try {
@@ -332,7 +362,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
-                if (onFailure == null) failed = true else onFailure()
+                if (onFailure == null) toast.show("加载失败，请重试", ToastTone.Failure) else onFailure()
             } finally {
                 busy = false
             }
@@ -341,17 +371,16 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     fun submitDownload(action: suspend () -> Unit) {
         load(
-            onFailure = { Toast.makeText(context, "加入下载队列失败，请重试", Toast.LENGTH_SHORT).show() },
+            onFailure = { toast.show("加入下载队列失败，请重试", ToastTone.Failure) },
         ) {
             action()
-            Toast.makeText(context, "已加入下载队列", Toast.LENGTH_SHORT).show()
+            toast.show("已加入下载队列", ToastTone.Success)
         }
     }
 
     fun back() {
         if (postingComment) return
         job?.cancel()
-        failed = false
         when {
             offline != null -> offline = null
             chapter != null -> chapter = null
@@ -363,36 +392,50 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         }
     }
 
-    fun resume(saved: ReadingPosition, openedAlbum: Album? = null) {
+    suspend fun openReadingPosition(saved: ReadingPosition, openedAlbum: Album? = null) {
         chapterOpenedAt = SystemClock.elapsedRealtime()
-        load {
-            val downloaded = withContext(Dispatchers.IO) {
-                offlineStore.list(account?.uid ?: 0L)
-                    .firstOrNull { it.key.album == saved.albumId && it.key.chapter == saved.chapterId && it.state == "ready" }
-                    ?.let { it to offlineStore.open(it) }
+        val downloaded = withContext(Dispatchers.IO) {
+            offlineStore.list(account?.uid ?: 0L)
+                .firstOrNull { it.key.album == saved.albumId && it.key.chapter == saved.chapterId && it.state == "ready" }
+                ?.let { it to offlineStore.open(it) }
+        }
+        if (downloaded != null) {
+            if (openedAlbum == null) {
+                tab = MainTab.Library
+                showFavorites = false
             }
-            if (downloaded != null) {
-                if (openedAlbum == null) {
-                    tab = MainTab.Library
-                    showFavorites = false
-                }
-                startPage = saved.page
-                offline = downloaded
-            } else {
-                val loadedAlbum = openedAlbum ?: gateway.album(saved.albumId)
-                val loadedChapter = gateway.chapter(saved.albumId, saved.chapterId)
-                album = loadedAlbum
-                chapterId = saved.chapterId
-                startPage = saved.page
-                chapter = loadedChapter
-            }
+            startPage = saved.page
+            offline = downloaded
+        } else {
+            val loadedAlbum = openedAlbum ?: gateway.album(saved.albumId)
+            val loadedChapter = gateway.chapter(saved.albumId, saved.chapterId)
+            coroutineContext.ensureActive()
+            album = loadedAlbum
+            chapterId = saved.chapterId
+            startPage = saved.page
+            chapter = loadedChapter
         }
     }
 
-    fun openWork(id: Long) = load {
+    fun resume(saved: ReadingPosition) = load { openReadingPosition(saved) }
+
+    fun openWork(id: Long, beforeOpen: () -> Unit = {}) = load {
         val item = gateway.album(id)
         progress.viewed(account?.uid, item)
+        beforeOpen()
         album = item
+    }
+
+    suspend fun openChapter(work: Album, target: ChapterLink, firstPageWidth: Int? = null) {
+        val openedAt = SystemClock.elapsedRealtime()
+        val loaded = gateway.chapter(work.id, target.id)
+        val firstPage = firstPageWidth?.let { gateway.page(loaded, 0, it) }
+        coroutineContext.ensureActive()
+        preparedFirstPage = firstPage?.let { loaded to it }
+        chapterOpenedAt = openedAt
+        chapterId = target.id
+        startPage = 0
+        chapter = loaded
     }
 
     moveFolders?.let { (albumId, folders) -> FavoriteMoveDialog(folders, { moveFolders = null }) { folder ->
@@ -400,7 +443,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         load {
             gateway.manageFolder("move", folder = folder, album = albumId)
             favorites.submit(favorites.query)
-            notice = "已移动收藏"
+            toast.show("已移动收藏", ToastTone.Success)
         }
     } }
 
@@ -416,19 +459,56 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         onDispose { onReadingChanged(false) }
     }
     val loadingVisible = busy && showBusy
+    val bottomInset = insets.calculateBottomPadding()
+    val direction = LocalLayoutDirection.current
+    val density = LocalDensity.current
+    var navigationHeight by remember(bottomInset, density) { mutableStateOf(mainNavigationRowHeight + 1.dp + bottomInset) }
+    val navigationGlass = rememberNavigationGlassBackdrop()
     val screen: @Composable () -> Unit = {
         val blur = if (canBlurBackdrop && (loadingVisible || searchOpen || settingsDialogOpen)) Modifier.blur(18.dp) else Modifier
-        Column(modifier.fillMaxSize().then(blur)) {
-            Column(Modifier.weight(1f).fillMaxWidth()) {
+        Box(
+            Modifier.fillMaxSize().padding(
+                start = insets.calculateStartPadding(direction), top = insets.calculateTopPadding(),
+                end = insets.calculateEndPadding(direction),
+            ).then(blur),
+        ) {
+            val contentBottom = if (overview) navigationBackdrop(navigationHeight, navigationGlass) else Modifier.padding(bottom = bottomInset)
+            Column(Modifier.fillMaxSize().then(contentBottom)) {
                 if (!overview && !reading) DetailHeader("作品详情", ::back)
-                if (failed) Text("加载失败，请重试", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-                notice?.let { Text(it, Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.primary) }
                 when {
                     downloadedChapter != null -> {
                         val (entry, local) = downloadedChapter
+                        val siblings by produceState(emptyList<DownloadEntry>(), entry.key.account, entry.key.album) {
+                            value = try {
+                                withContext(Dispatchers.IO) {
+                                    offlineStore.list(entry.key.account)
+                                        .filter { it.key.album == entry.key.album && it.state == "ready" }
+                                }
+                            } catch (_: SQLiteException) {
+                                emptyList()
+                            }
+                        }
+                        val chapters = remember(siblings) {
+                            siblings.map { ChapterLink(it.key.chapter, it.chapterTitle) }
+                        }
                         ChapterPages(local, local.title, local.files.size, chapterOpenedAt, startPage, display, volume,
                             onBack = ::back, onSettings = onDisplaySettings,
-                            loadPage = { index, width -> ReaderGateway.offlinePage(local.files[index], width) }) { page ->
+                            chapters = chapters, currentChapterId = entry.key.chapter, canSwitch = !busy,
+                            onChapter = { target, width ->
+                                val next = siblings.first { it.key.chapter == target.id }
+                                val openedAt = SystemClock.elapsedRealtime()
+                                val loaded = withContext(Dispatchers.IO) { offlineStore.open(next) }
+                                val firstPage = ReaderGateway.offlinePage(loaded.files.first(), width)
+                                coroutineContext.ensureActive()
+                                preparedFirstPage = loaded to firstPage
+                                chapterOpenedAt = openedAt
+                                startPage = 0
+                                offline = next to loaded
+                            },
+                            loadPage = { index, width ->
+                                val prepared = preparedFirstPage?.takeIf { index == 0 && it.first === local }
+                                prepared?.second ?: ReaderGateway.offlinePage(local.files[index], width)
+                            }) { page ->
                             progress.save(account?.uid, ReadingPosition(entry.key.album, entry.albumTitle, entry.key.chapter, page))
                         }
                     }
@@ -463,7 +543,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         }
                         HorizontalDivider(Modifier.padding(horizontal = jasmineGutter), color = MaterialTheme.colorScheme.outlineVariant)
                         if (showFavorites) {
-                            CatalogScreen(favorites, gateway, canOpen = !busy, onOpen = ::openWork,
+                            CatalogScreen(favorites, gateway, canOpen = !busy, bottomPadding = navigationHeight, onOpen = ::openWork,
                                 onReauthenticate = onReauthenticateFavorites)
                         } else {
                             OfflineShelf(offlineStore, account?.uid ?: 0L, busy, open = { entry ->
@@ -474,23 +554,31 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     chapterOpenedAt = SystemClock.elapsedRealtime()
                                     offline = entry to local
                                 }
-                            }, retry = { key -> submitDownload { downloads.retry(key) } }, delete = downloads::delete)
+                            }, retry = { key -> submitDownload { downloads.retry(key) } }, delete = downloads::delete,
+                                bottomPadding = navigationHeight)
                         }
                     }
                     overview && tab == MainTab.History -> {
-                        HistoryScreen(progress, account?.uid, onAlbum = ::openWork, onSearch = { entry ->
+                        HistoryScreen(progress, account?.uid, onAlbum = { openWork(it) }, onSearch = { entry ->
                             catalog.submit(CatalogQuery.Search(entry.query, entry.field, entry.order))
                             tab = MainTab.Discover
-                        }, onResume = ::resume)
+                        }, onResume = ::resume, bottomPadding = navigationHeight)
                     }
-                    selectedChapter != null && selectedAlbum != null -> ChapterPages(selectedChapter, selectedChapter.title,
-                        selectedChapter.pageCount, chapterOpenedAt, startPage, display, volume,
-                        onBack = ::back, onSettings = onDisplaySettings,
-                        loadPage = { index, width -> gateway.page(selectedChapter, index, width) }) { page ->
-                        try {
-                            progress.save(account?.uid, ReadingPosition(selectedAlbum.id, selectedAlbum.title, selectedChapterId, page))
-                        } catch (error: SQLiteException) {
-                            Log.w("JasmineReader", "Unable to save reading progress", error)
+                    selectedChapter != null && selectedAlbum != null -> {
+                        ChapterPages(selectedChapter, selectedChapter.title,
+                            selectedChapter.pageCount, chapterOpenedAt, startPage, display, volume,
+                            onBack = ::back, onSettings = onDisplaySettings,
+                            chapters = selectedAlbum.chapters, currentChapterId = selectedChapterId, canSwitch = !busy,
+                            onChapter = { target, width -> openChapter(selectedAlbum, target, width) },
+                            loadPage = { pageIndex, width ->
+                                val prepared = preparedFirstPage?.takeIf { pageIndex == 0 && it.first === selectedChapter }
+                                prepared?.second ?: gateway.page(selectedChapter, pageIndex, width)
+                            }) { page ->
+                            try {
+                                progress.save(account?.uid, ReadingPosition(selectedAlbum.id, selectedAlbum.title, selectedChapterId, page))
+                            } catch (error: SQLiteException) {
+                                Log.w("JasmineReader", "Unable to save reading progress", error)
+                            }
                         }
                     }
                     selectedAlbum != null -> albumUiState.SaveableStateProvider(selectedAlbum.id) {
@@ -498,17 +586,9 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             position.albumId == selectedAlbum.id && selectedAlbum.chapters.any { it.id == position.chapterId }
                         }
                         AlbumScreen(selectedAlbum, gateway, enabled = !busy, account = account,
-                        onResume = saved?.let { position -> { resume(position, selectedAlbum) } },
+                        onResume = saved?.let { position -> { openReadingPosition(position, selectedAlbum) } },
                         onPostingChanged = { postingComment = it },
-                        onChapter = { item ->
-                            chapterOpenedAt = SystemClock.elapsedRealtime()
-                            load {
-                                val loaded = gateway.chapter(selectedAlbum.id, item.id)
-                                chapterId = item.id
-                                startPage = 0
-                                chapter = loaded
-                            }
-                        }, onDownload = { chapters ->
+                        onChapter = { openChapter(selectedAlbum, it) }, onDownload = { chapters ->
                             submitDownload { downloads.enqueue(account?.uid, selectedAlbum, chapters) }
                         }, onFavorite = {
                             load {
@@ -520,7 +600,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         })
                     }
                     tab == MainTab.Settings -> {
-                        LazyColumn(contentPadding = PaddingValues(horizontal = jasmineGutter, vertical = 6.dp),
+                        LazyColumn(contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter,
+                            top = 6.dp, bottom = 6.dp + navigationHeight),
                             verticalArrangement = Arrangement.spacedBy(18.dp)) {
                             item {
                                 SettingsGroup("账号") {
@@ -537,17 +618,27 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     SettingsRow("应用与阅读设置", "主题、阅读模式与音量键", JasmineGlyph.Settings, !busy, onDisplaySettings)
                                 }
                             }
+                            item {
+                                Text(
+                                    "缺省封面 · ESO/Y. Beletsky · CC BY 4.0",
+                                    Modifier.padding(horizontal = 12.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                     else -> {
-                        CatalogScreen(catalog, gateway, canOpen = !busy,
+                        CatalogScreen(catalog, gateway, canOpen = !busy, bottomPadding = navigationHeight,
                             onSearch = { searchOpen = true }, onOpen = ::openWork)
                     }
                 }
             }
-            if (overview) MainNavigation(tab, enabled = !busy) { selected ->
-                failed = false
-                notice = null
+            if (overview) MainNavigation(
+                tab, enabled = !busy, bottomInset = bottomInset, backdrop = navigationGlass,
+                modifier = Modifier.align(Alignment.BottomCenter),
+                onSizeChanged = { navigationHeight = with(density) { it.height.toDp() } },
+            ) { selected ->
                 tab = selected
             }
         }
@@ -556,6 +647,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         Box {
             screen()
             if (loadingVisible) JasmineLoadingOverlay()
+            JasmineToastHost(toast)
         }
     }
     if (reading) JasmineTheme(true) { Surface(color = MaterialTheme.colorScheme.background, content = content) }
@@ -563,7 +655,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     if (searchOpen) {
         DiscoverSearch(progress, account?.uid, catalog.query as? CatalogQuery.Search,
-            directory = catalog.directory, directoryFailed = catalog.directoryFailed,
+            directory = catalog.directory, directoryFailed = catalog.directoryFailed, directoryLoading = catalog.directoryLoading,
             onRetryDirectory = catalog::refreshDirectory,
             onDismiss = { searchOpen = false }, onSearch = {
                 catalog.submit(it)
@@ -575,12 +667,14 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 @Composable
 private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: Long, startPage: Int,
     display: DisplaySettings, volume: SharedFlow<Int>, onBack: () -> Unit, onSettings: () -> Unit,
+    chapters: List<ChapterLink>, currentChapterId: Long, canSwitch: Boolean, onChapter: suspend (ChapterLink, Int) -> Unit,
     loadPage: suspend (Int, Int) -> ReaderPage, onPosition: suspend (Int) -> Unit) {
     val firstFrame = remember(source) { AtomicBoolean(false) }
     val initialPage = remember(source) { startPage.coerceIn(0, pageCount - 1) }
     var visiblePage by remember(source) { mutableIntStateOf(initialPage) }
     var zoom by remember(source, display.layout, display.direction) { mutableStateOf<ReaderZoom?>(null) }
-    var showControls by remember(source) { mutableStateOf(false) }
+    var showControls by remember { mutableStateOf(false) }
+    var showChapters by remember(source) { mutableStateOf(false) }
     var viewportOrigin by remember { mutableStateOf(Offset.Zero) }
     var stripZoom by remember(source, display.layout, display.direction) { mutableFloatStateOf(1f) }
     var panX by remember(source, display.layout, display.direction) { mutableFloatStateOf(0f) }
@@ -602,7 +696,9 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
         if (anchor.x in width * 0.2f..width * 0.8f) showControls = !showControls
     }
     BoxWithConstraints(
-        Modifier.fillMaxSize().onGloballyPositioned { viewportOrigin = it.positionInRoot() }
+        Modifier.fillMaxSize()
+            .then(if (showChapters && canBlurBackdrop) Modifier.blur(18.dp) else Modifier)
+            .onGloballyPositioned { viewportOrigin = it.positionInRoot() }
             .pointerInput(source) {
                 detectTapGestures { toggleControls(it, size.width) }
             },
@@ -646,14 +742,20 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
                     }
                 })
         }
-        key(display.layout, display.direction) {
+        key(source, display.layout, display.direction) {
             val pageAtEntry = remember { visiblePage.coerceIn(0, pageCount - 1) }
             if (pagerMode) {
                 val groupCount = (pageCount + batch - 1) / batch
                 val pages = rememberPagerState(initialPage = pageAtEntry / batch) { groupCount }
-                LaunchedEffect(source, pages) { snapshotFlow { pages.settledPage }.collect { reportPosition(it * batch) } }
+                LaunchedEffect(showChapters) { if (showChapters) pages.stopScroll() }
+                LaunchedEffect(pages) {
+                    snapshotFlow { pages.settledPage }.collect { group ->
+                        reportPosition(if (visiblePage / batch == group) visiblePage else group * batch)
+                    }
+                }
                 LaunchedEffect(source, pages, volume) {
                     volume.collect { delta ->
+                        if (showChapters) return@collect
                         zoom = null
                         pages.scrollToPage((pages.currentPage + delta).coerceIn(0, groupCount - 1))
                     }
@@ -670,9 +772,15 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
                 else HorizontalPager(pages, Modifier.fillMaxSize(), reverseLayout = reverse, userScrollEnabled = zoom == null) { group(it) }
             } else {
                 val position = rememberLazyListState(initialFirstVisibleItemIndex = pageAtEntry)
-                LaunchedEffect(source, position) { snapshotFlow { position.firstVisibleItemIndex.coerceAtMost(pageCount - 1) }.collect { reportPosition(it) } }
+                LaunchedEffect(showChapters) { if (showChapters) position.stopScroll() }
+                LaunchedEffect(position) {
+                    snapshotFlow { position.firstVisibleItemIndex.coerceAtMost(pageCount - 1) }.collect {
+                        reportPosition(it)
+                    }
+                }
                 LaunchedEffect(source, position, volume) {
                     volume.collect { delta ->
+                        if (showChapters) return@collect
                         zoom = null
                         position.scrollToItem((position.firstVisibleItemIndex + delta).coerceIn(0, pageCount - 1))
                     }
@@ -702,7 +810,6 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
             }, onTap = { toggleControls(it, viewport.width) }, onReset = { zoom = null })
         }
         if (showControls) {
-            val colors = MaterialTheme.colorScheme
             JasmineGlass(Modifier.align(Alignment.TopCenter).fillMaxWidth(),
                 shape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(end = 16.dp),
@@ -714,16 +821,221 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
             }
             JasmineGlass(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                 shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)) {
-                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
+                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        enabled = canSwitch && chapters.isNotEmpty(),
+                        onClick = { showChapters = true },
+                    ) {
+                        JasmineIcon(JasmineGlyph.ChapterList, Modifier.semantics { contentDescription = "章节列表" })
+                    }
                     Text("${visiblePage + 1} / $pageCount", Modifier.weight(1f),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge,
+                        textAlign = TextAlign.Center)
                     IconButton(onClick = onSettings) {
                         JasmineIcon(JasmineGlyph.Settings, Modifier.semantics { contentDescription = "阅读设置" })
                     }
                 }
             }
         }
+        if (showChapters) {
+            ReaderChapterSheet(chapters, currentChapterId, maxHeight * 0.60f, onDismiss = { showChapters = false }) { target ->
+                onChapter(target, (widthPx / batch).coerceAtLeast(1))
+            }
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+private fun ReaderChapterSheet(
+    chapters: List<ChapterLink>, currentChapterId: Long, sheetHeight: Dp,
+    onDismiss: () -> Unit, onChapter: suspend (ChapterLink) -> Unit,
+) {
+    val currentIndex = remember(chapters, currentChapterId) {
+        chapters.indexOfFirst { it.id == currentChapterId }.coerceAtLeast(0)
+    }
+    val listState = rememberLazyListState(currentIndex)
+    var query by remember { mutableStateOf("") }
+    var loadingId by remember { mutableStateOf<Long?>(null) }
+    var failedId by remember { mutableStateOf<Long?>(null) }
+    var switchJob by remember { mutableStateOf<Job?>(null) }
+    val toast = remember { JasmineToastState() }
+    val found = remember(chapters, query) { filterReaderChapters(chapters, query) }
+    val scope = rememberCoroutineScope()
+    val keyboard = LocalSoftwareKeyboardController.current
+    val colors = MaterialTheme.colorScheme
+    val chapterShape = RoundedCornerShape(8.dp)
+    val chapterFill = remember(colors) {
+        Brush.verticalGradient(
+            0f to colors.onSurface.copy(alpha = 0.13f),
+            0.15f to colors.surfaceContainerHighest.copy(alpha = 0.49f),
+            1f to colors.surfaceContainerHigh.copy(alpha = 0.26f),
+        )
+    }
+    val currentFill = remember(colors) {
+        Brush.verticalGradient(
+            0f to colors.primary.copy(alpha = 0.24f),
+            0.15f to colors.primaryContainer.copy(alpha = 0.72f),
+            1f to colors.primaryContainer.copy(alpha = 0.45f),
+        )
+    }
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { value ->
+        if (value == SheetValue.Hidden) switchJob?.cancel()
+        true
+    })
+    LaunchedEffect(query, currentIndex) {
+        if (found.isNotEmpty()) listState.scrollToItem(if (query.isBlank()) currentIndex else 0)
+    }
+
+    fun select(item: ChapterLink) {
+        if (loadingId != null) return
+        if (item.id == currentChapterId) {
+            onDismiss()
+            return
+        }
+        keyboard?.hide()
+        failedId = null
+        loadingId = item.id
+        switchJob = scope.launch {
+            try {
+                onChapter(item)
+                onDismiss()
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                failedId = item.id
+                toast.show("切章失败，已保留原页", ToastTone.Failure)
+            } finally {
+                loadingId = null
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = {
+            switchJob?.cancel()
+            onDismiss()
+        },
+        sheetState = sheet,
+        containerColor = Color.Transparent,
+        dragHandle = null,
+    ) {
+        JasmineGlass(
+            modifier = Modifier.fillMaxWidth().height(sheetHeight),
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+            dialog = true,
+        ) {
+            JasmineToastHost(toast, abovePanel = true)
+            Column(Modifier.fillMaxSize().padding(horizontal = jasmineGutter)) {
+                BottomSheetDefaults.DragHandle(Modifier.align(Alignment.CenterHorizontally))
+                if (chapters.size > 30) {
+                    ChapterSearchField(
+                        value = query,
+                        onValueChange = { query = it },
+                        enabled = loadingId == null,
+                    )
+                }
+                if (found.isEmpty()) {
+                    Text("未找到章节", Modifier.padding(vertical = 16.dp), color = colors.onSurfaceVariant)
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxWidth().weight(1f).selectableGroup(),
+                        contentPadding = PaddingValues(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(found) { item ->
+                            val current = item.id == currentChapterId
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    .clip(chapterShape)
+                                    .background(if (current) currentFill else chapterFill)
+                                    .border(
+                                        1.dp,
+                                        if (current) colors.primary.copy(alpha = 0.75f) else colors.outlineVariant,
+                                        chapterShape,
+                                    )
+                                    .selectable(selected = current, enabled = loadingId == null,
+                                        role = Role.Button, onClick = { select(item) })
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(item.title, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                when (item.id) {
+                                    loadingId -> Text("加载中…", style = MaterialTheme.typography.labelMedium)
+                                    failedId -> TextButton(onClick = { select(item) }) { Text("重试") }
+                                    currentChapterId -> Surface(shape = RoundedCornerShape(50), color = colors.primaryContainer) {
+                                        Text("当前", Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            color = colors.onPrimaryContainer, style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChapterSearchField(value: String, onValueChange: (String) -> Unit, enabled: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(12.dp)
+    val textStyle = MaterialTheme.typography.bodyMedium
+    var focused by remember { mutableStateOf(false) }
+    val outline = if (focused && enabled) Modifier.border(1.dp, colors.primary, shape) else Modifier
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        enabled = enabled,
+        singleLine = true,
+        textStyle = textStyle.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.primary),
+        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).height(48.dp)
+            .clip(shape)
+            .background(colors.surfaceContainerHigh.copy(alpha = 0.88f))
+            .then(outline)
+            .onFocusChanged { focused = it.isFocused }
+            .semantics { contentDescription = "搜索章节" },
+        decorationBox = { input ->
+            Row(
+                Modifier.fillMaxSize().padding(start = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                JasmineIcon(JasmineGlyph.Search, Modifier.size(18.dp), color = colors.onSurfaceVariant)
+                Box(Modifier.weight(1f).padding(end = if (value.isEmpty()) 12.dp else 0.dp)) {
+                    if (value.isEmpty()) {
+                        Text("输入话数或标题", color = colors.onSurfaceVariant, style = textStyle, maxLines = 1)
+                    }
+                    input()
+                }
+                if (value.isNotEmpty()) {
+                    IconButton(enabled = enabled, onClick = { onValueChange("") },
+                        modifier = Modifier.semantics { contentDescription = "清空章节搜索" }) {
+                        JasmineIcon(JasmineGlyph.Close, Modifier.size(18.dp), color = colors.onSurfaceVariant)
+                    }
+                }
+            }
+        },
+    )
+}
+
+private val chapterNumberQuery = Regex("""(?:第\s*)?(\d+(?:\.\d+)?)\s*[话話章回]?""")
+private val chapterNumberInTitle = Regex("""(?:第\s*)?(\d+(?:\.\d+)?)\s*[话話章回]""")
+
+private fun filterReaderChapters(chapters: List<ChapterLink>, query: String): List<ChapterLink> {
+    val text = query.trim()
+    if (text.isEmpty()) return chapters
+    val number = chapterNumberQuery.matchEntire(text)?.groupValues?.get(1)?.toBigDecimalOrNull()
+    if (number == null) return chapters.filter { it.title.contains(text, ignoreCase = true) }
+    return chapters.filter { chapter ->
+        val title = chapter.title.trim()
+        val labelledNumber = chapterNumberInTitle.find(title)?.groupValues?.get(1) ?: title
+        labelledNumber.toBigDecimalOrNull()?.compareTo(number) == 0
     }
 }
 
