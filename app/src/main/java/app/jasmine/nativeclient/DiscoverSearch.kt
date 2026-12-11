@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,9 +42,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -284,7 +288,7 @@ private fun SearchBlocks(
         Box(Modifier.fillMaxWidth().heightIn(min = availableHeight), contentAlignment = Alignment.Center) {
             when {
                 failed -> JasmineRetryButton("板块", onRetry = onRetry)
-                loading || directory == null -> JasmineRetryLoading()
+                loading || directory == null -> SearchTagSkeleton(Modifier.fillMaxWidth().height(availableHeight))
                 else -> Text("暂无板块", color = colors.onSurfaceVariant)
             }
         }
@@ -312,7 +316,29 @@ private fun SearchBlocks(
             if (failed || loading) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (failed) JasmineRetryButton("板块", onRetry = onRetry)
-                    else JasmineRetryLoading()
+                    else JasmineLoadingLine("正在刷新分类")
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun SearchTagSkeleton(modifier: Modifier) {
+    JasmineLoadingSurface("正在加载搜索分类", modifier) { brush ->
+        val rowHeight = 36.dp.toPx()
+        clipRect {
+            for (row in 0 until 6) {
+                val y = row * rowHeight
+                if (y >= size.height) break
+                var x = 0f
+                val count = if (row % 3 == 0) 1 else 5
+                for (column in 0 until count) {
+                    val width = (if (count == 1) 64 else 20 + (row + column) % 3 * 10).dp.toPx()
+                    if (x + width > size.width) break
+                    drawRoundRect(brush, Offset(x, y + 12.dp.toPx()), Size(width, 9.dp.toPx()), CornerRadius(4.dp.toPx()))
+                    x += width + 16.dp.toPx()
                 }
             }
         }

@@ -38,7 +38,6 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -60,6 +59,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.drawLayer
@@ -257,14 +258,8 @@ internal fun JasmineLoadingOverlay() {
         contentAlignment = Alignment.Center,
     ) {
         JasmineGlass(shape = RoundedCornerShape(18.dp), dialog = true) {
-            Row(
-                Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                    .padding(horizontal = 22.dp, vertical = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                Text("加载中…", style = MaterialTheme.typography.labelLarge)
+            Box(Modifier.size(84.dp, 44.dp), contentAlignment = Alignment.Center) {
+                JasmineLoadingLine("正在加载", width = 44.dp, delayMillis = 0)
             }
         }
     }
@@ -660,11 +655,6 @@ internal fun JasmineRetryButton(label: String, enabled: Boolean = true, onRetry:
 }
 
 @Composable
-internal fun JasmineRetryLoading() {
-    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-}
-
-@Composable
 internal fun loadingHasWaited(millis: Long): Boolean {
     var ready by remember(millis) { mutableStateOf(millis == 0L) }
     LaunchedEffect(millis) {
@@ -675,21 +665,66 @@ internal fun loadingHasWaited(millis: Long): Boolean {
 }
 
 @Composable
-internal fun JasmineLoadingArc(description: String, diameter: Dp, delayMillis: Long = 120) {
-    if (!loadingHasWaited(delayMillis)) return
+internal fun JasmineLoadingSurface(
+    description: String,
+    modifier: Modifier,
+    delayMillis: Long = 150,
+    draw: DrawScope.(Brush) -> Unit,
+) {
+    val ready = loadingHasWaited(delayMillis)
+    val label = if (ready) Modifier.semantics {
+        contentDescription = description
+        liveRegion = LiveRegionMode.Polite
+    } else Modifier
     val colors = MaterialTheme.colorScheme
-    val angle = rememberInfiniteTransition(label = "Loading arc").animateFloat(
-        initialValue = 0f, targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(960, easing = LinearEasing)), label = "Arc angle",
+    val phase = if (ready) rememberInfiniteTransition(label = "Loading sweep").animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1450, easing = LinearEasing)), label = "Sweep position",
+    ) else null
+    Canvas(modifier.then(label)) {
+        if (phase != null && size.width > 0f) {
+            val base = lerp(colors.onSurface, colors.surface, 0.85f)
+            val highlight = lerp(base, colors.primary, 0.28f)
+            val radius = size.width * 0.30f
+            val center = (size.width + 2 * radius) * phase.value - radius
+            val brush = Brush.horizontalGradient(listOf(base, highlight, base), center - radius, center + radius)
+            draw(brush)
+        }
+    }
+}
+
+@Composable
+internal fun JasmineLoadingLine(
+    description: String,
+    width: Dp = 28.dp,
+    delayMillis: Long = 150,
+) {
+    JasmineLoadingSurface(description, Modifier.size(width, 3.dp), delayMillis) { brush ->
+        drawRoundRect(brush, cornerRadius = CornerRadius(size.height / 2))
+    }
+}
+
+@Composable
+internal fun JasmineImageLoading(description: String) {
+    val tint = MaterialTheme.colorScheme.onSurface
+    val opacity = rememberInfiniteTransition(label = "Image placeholder").animateFloat(
+        initialValue = 0.035f, targetValue = 0.075f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "Placeholder opacity",
     )
-    Canvas(Modifier.size(diameter).semantics { contentDescription = description }) {
-        val stroke = 1.5.dp.toPx()
-        drawCircle(colors.onSurfaceVariant.copy(alpha = 0.12f), radius = (size.minDimension - stroke) / 2,
-            style = Stroke(width = stroke))
-        drawArc(colors.primary.copy(alpha = 0.76f), startAngle = angle.value - 90f,
-            sweepAngle = 95f, useCenter = false, topLeft = Offset(stroke / 2, stroke / 2),
-            size = Size(size.width - stroke, size.height - stroke),
-            style = Stroke(width = stroke, cap = StrokeCap.Round))
+    Canvas(Modifier.fillMaxSize().semantics { contentDescription = description }) {
+        drawRect(tint, alpha = opacity.value)
+    }
+}
+
+@Composable
+internal fun JasmineActionLabel(label: String, waiting: Boolean, description: String) {
+    Box(contentAlignment = Alignment.Center) {
+        if (waiting) {
+            Text(label, Modifier.alpha(0f).clearAndSetSemantics {})
+            JasmineLoadingLine(description, width = 26.dp)
+        } else {
+            Text(label)
+        }
     }
 }
 
@@ -716,25 +751,13 @@ internal fun JasmineRetryIcon(description: String, enabled: Boolean = true, onRe
 
 @Composable
 internal fun DiscoverCategorySkeleton() {
-    val colors = MaterialTheme.colorScheme
-    val pulse = rememberInfiniteTransition(label = "Category loading").animateFloat(
-        initialValue = 0.72f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
-        label = "Category opacity",
-    )
-    Row(
-        Modifier.heightIn(min = 48.dp).graphicsLayer { alpha = pulse.value }
-            .semantics { contentDescription = "正在加载分类" },
-        horizontalArrangement = Arrangement.spacedBy(discoverCategorySpacing),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (width in listOf(52, 64, 78, 56)) {
-            JasmineGlass(
-                modifier = Modifier.size(width.dp, 34.dp),
-                shape = discoverCategoryShape,
-                tint = lerp(colors.surface, colors.primary, 0.08f),
-            ) {}
+    JasmineLoadingSurface("正在加载分类", Modifier.fillMaxWidth().height(48.dp)) { brush ->
+        var x = 0f
+        clipRect {
+            for (width in listOf(52.dp, 64.dp, 78.dp, 56.dp)) {
+                drawRoundRect(brush, Offset(x, 7.dp.toPx()), Size(width.toPx(), 34.dp.toPx()), CornerRadius(8.dp.toPx()))
+                x += (width + discoverCategorySpacing).toPx()
+            }
         }
     }
 }
@@ -854,7 +877,7 @@ internal fun BookCover(
 }
 
 @Composable
-internal fun SettingsRow(title: String, detail: String, icon: JasmineGlyph, enabled: Boolean, onClick: () -> Unit) {
+internal fun SettingsRow(title: String, detail: String, icon: JasmineGlyph, enabled: Boolean, waiting: String? = null, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth(), color = Color.Transparent) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
@@ -862,8 +885,14 @@ internal fun SettingsRow(title: String, detail: String, icon: JasmineGlyph, enab
             JasmineIcon(icon, Modifier.size(22.dp), color = colors.onSurfaceVariant)
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (waiting == null) {
+                    Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                } else {
+                    Box(Modifier.height(16.dp), contentAlignment = Alignment.CenterStart) {
+                        JasmineLoadingLine(waiting, width = 38.dp)
+                    }
+                }
             }
             JasmineIcon(JasmineGlyph.Next, color = colors.onSurfaceVariant)
         }

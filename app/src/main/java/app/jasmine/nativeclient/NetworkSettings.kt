@@ -190,9 +190,9 @@ internal fun NetworkDialog(
     var settings by remember { mutableStateOf(saved) }
     var directory by remember { mutableStateOf<RouteDirectory?>(null) }
     var expanded by remember { mutableStateOf<NetworkRoute?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    var operation by remember { mutableStateOf<String?>(null) }
+    val busy = operation != null
     var measuring by remember { mutableStateOf<Pair<NetworkRoute, String>?>(null) }
-    var selectingBest by remember { mutableStateOf(false) }
     var measurements by remember { mutableStateOf(emptyMap<Pair<NetworkRoute, String>, RouteMeasurement?>()) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
@@ -200,9 +200,9 @@ internal fun NetworkDialog(
 
     LaunchedEffect(Unit) { directory = loadDirectory() }
 
-    fun runOperation(action: suspend () -> Unit) {
-        if (busy) return
-        busy = true
+    fun runOperation(label: String, action: suspend () -> Unit) {
+        if (operation != null) return
+        operation = label
         scope.launch {
             try {
                 action()
@@ -211,7 +211,7 @@ internal fun NetworkDialog(
             } catch (_: Exception) {
                 toast.show("操作失败，请重试", ToastTone.Failure)
             } finally {
-                busy = false
+                operation = null
             }
         }
     }
@@ -228,7 +228,7 @@ internal fun NetworkDialog(
     }
 
     fun measure(route: NetworkRoute, origin: String) {
-        if (busy || measuring != null) return
+        if (operation != null || measuring != null) return
         val key = route to origin
         measuring = key
         scope.launch {
@@ -286,7 +286,9 @@ internal fun NetworkDialog(
         toast = toast,
         actions = { dismiss ->
             TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") }
-            Button(enabled = !busy, onClick = { runOperation { onSave(settings) } }) { Text("保存") }
+            Button(enabled = !busy, onClick = { runOperation("保存") { onSave(settings) } }) {
+                JasmineActionLabel("保存", operation == "保存", "正在保存网络设置")
+            }
         },
     ) {
         val routeRowHeight = 52.dp
@@ -324,7 +326,6 @@ internal fun NetworkDialog(
                     items(hosts, key = { it }) { origin ->
                         val key = route to origin
                         val note = when {
-                            measuring == key -> "测速中…"
                             key in measurements -> measurements[key]?.label ?: "连接失败"
                             else -> null
                         }
@@ -349,7 +350,7 @@ internal fun NetworkDialog(
                                 }
                             }
                             TextButton(enabled = !busy && measuring == null, onClick = { measure(route, origin) }) {
-                                Text("测速")
+                                JasmineActionLabel("测速", measuring == key, "正在测速")
                             }
                         }
                     }
@@ -367,19 +368,12 @@ internal fun NetworkDialog(
                 colors = actionColors,
                 onClick = {
                     if (previous == null) return@TextButton
-                    runOperation {
-                        selectingBest = true
-                        try {
-                            selectBest(previous)
-                        } finally {
-                            selectingBest = false
-                        }
-                    }
+                    runOperation("一键选优") { selectBest(previous) }
                 },
-            ) { Text(if (selectingBest) "选优中…" else "一键选优") }
+            ) { JasmineActionLabel("一键选优", operation == "一键选优", "正在测试所有线路") }
             TextButton(enabled = !busy && previous != null, colors = actionColors, onClick = {
                 if (previous == null) return@TextButton
-                runOperation {
+                runOperation("更新分流") {
                     val result = refresh(settings)
                     val next = previous.copy(
                         api = result.api.ifEmpty { previous.api },
@@ -392,13 +386,13 @@ internal fun NetworkDialog(
                     }
                     toast.show(summary, if (result.api.isEmpty() || result.images.isEmpty()) ToastTone.Failure else ToastTone.Success)
                 }
-            }) { Text("更新分流") }
+            }) { JasmineActionLabel("更新分流", operation == "更新分流", "正在更新分流") }
             TextButton(enabled = !busy, colors = actionColors, onClick = {
-                runOperation {
+                runOperation("清理阅读缓存") {
                     clearCache()
                     toast.show("已清理阅读缓存", ToastTone.Success)
                 }
-            }) { Text("清理阅读缓存") }
+            }) { JasmineActionLabel("清理阅读缓存", operation == "清理阅读缓存", "正在清理阅读缓存") }
         }
     }
 }

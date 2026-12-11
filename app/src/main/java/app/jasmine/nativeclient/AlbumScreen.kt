@@ -302,7 +302,7 @@ internal fun AlbumScreen(
                 val top = with(LocalDensity.current) { headerBottom.coerceAtLeast(0).toDp() }
                     .coerceAtMost((maxHeight - 48.dp).coerceAtLeast(0.dp))
                 Box(Modifier.matchParentSize().padding(top = top), contentAlignment = Alignment.Center) {
-                    if (pendingChapter != null) JasmineRetryLoading()
+                    if (pendingChapter != null) JasmineLoadingLine("正在打开章节", width = 22.dp)
                     else if (retry != null) JasmineRetryButton("章节", enabled = enabled) { requestChapter(retry) }
                 }
             }

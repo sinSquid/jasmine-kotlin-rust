@@ -42,6 +42,7 @@ internal data class DownloadEntry(
     val chapterTitle: String,
     val total: Int,
     val state: String,
+    val downloadedPages: Int,
 )
 
 internal data class OfflineChapter(val title: String, val files: List<PageLocation>)
@@ -98,14 +99,18 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     }
 
     fun list(account: Long): List<DownloadEntry> = readableDatabase.rawQuery(
-        """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state
+        """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state,
+            CASE WHEN d.state IN ('running', 'queued') AND d.total > 0 THEN (
+                SELECT COUNT(*) FROM download_pages p
+                WHERE p.account=d.account AND p.album=d.album AND p.chapter=d.chapter AND p.page>=0 AND p.page<d.total
+            ) ELSE 0 END
             FROM downloads d WHERE d.account=? ORDER BY d.album_title, d.album, d.chapter""",
         arrayOf(account.toString()),
     ).use { cursor ->
         buildList {
             while (cursor.moveToNext()) {
                 add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
-                    cursor.getString(3), cursor.getInt(4), cursor.getString(5)))
+                    cursor.getString(3), cursor.getInt(4), cursor.getString(5), cursor.getInt(6)))
             }
         }
     }

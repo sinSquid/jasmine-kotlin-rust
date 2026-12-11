@@ -3,11 +3,7 @@ package app.jasmine.nativeclient
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -59,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -317,7 +314,7 @@ private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周
 @Composable
 internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen: Boolean,
     onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp,
-    openingAlbum: Long? = null,
+    openingAlbum: Long? = null, statusBarInset: Dp = 0.dp,
     onOpen: (Long, () -> Unit) -> Unit) {
     val weeklyControls = if (onSearch != null) state.weekly else null
     var filterMenu by remember(state) { mutableStateOf<JasmineGlyph?>(null) }
@@ -391,7 +388,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                                 JasmineRetryButton("分类", onRetry = state::refreshDirectory)
                             } else if (state.directoryLoading && !state.directory?.categories.isNullOrEmpty()) {
                                 Box(Modifier.heightIn(min = 48.dp).widthIn(min = 60.dp), contentAlignment = Alignment.Center) {
-                                    JasmineRetryLoading()
+                                    JasmineLoadingLine("正在刷新分类")
                                 }
                             } else if (state.directory?.categories.isNullOrEmpty()) {
                                 Text("暂无分类")
@@ -441,20 +438,45 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
         val colors = MaterialTheme.colorScheme
         val dark = colors.surface.luminance() < 0.5f
         var headerHeight by remember { mutableIntStateOf(0) }
-        val topPadding = with(LocalDensity.current) { headerHeight.toDp() }
-        val capture = if (state.gridState.canScrollBackward) discoverHeaderBackdrop(headerHeight) else Modifier
+        val topPadding = statusBarInset + with(LocalDensity.current) { headerHeight.toDp() }
+        val scrollingUnderHeader = state.gridState.canScrollBackward
+        val capture = if (scrollingUnderHeader) discoverHeaderBackdrop(topPadding) else Modifier
         Box(layout.fillMaxSize()) {
             CatalogGrid(
-                state, gateway, canOpen, columns = GridCells.Fixed(4), autoLoad = true,
+                state, gateway, canOpen, columns = 4, autoLoad = true,
                 modifier = Modifier.fillMaxSize().then(capture), onReauthenticate = onReauthenticate,
                 topPadding = topPadding, bottomPadding = bottomPadding, onOpen = onOpen,
             )
             val tint = if (canBlurBackdrop) colors.surface.copy(alpha = if (dark) 0.80f else 0.76f) else colors.surface
+            val statusGlass = Modifier.drawWithCache {
+                val statusBottom = statusBarInset.toPx().coerceAtMost(size.height)
+                val fadeBottom = (statusBottom + 8.dp.toPx()).coerceAtMost(size.height)
+                val statusTint = if (scrollingUnderHeader) {
+                    colors.background.copy(alpha = if (dark) 0.80f else 0.76f)
+                } else {
+                    colors.background
+                }
+                val protection = Brush.verticalGradient(
+                    0f to statusTint.copy(alpha = if (scrollingUnderHeader) 0.86f else 1f),
+                    (statusBottom / fadeBottom.coerceAtLeast(1f)) to statusTint,
+                    1f to tint,
+                    endY = fadeBottom,
+                )
+                onDrawBehind {
+                    if (statusBottom > 0f) {
+                        drawRect(protection, size = Size(size.width, fadeBottom))
+                        drawRect(tint, topLeft = Offset(0f, fadeBottom), size = Size(size.width, size.height - fadeBottom))
+                    } else {
+                        drawRect(tint)
+                    }
+                }
+            }
             Surface(
-                modifier = Modifier.fillMaxWidth().onSizeChanged { headerHeight = it.height },
-                color = tint,
+                modifier = Modifier.fillMaxWidth().then(statusGlass),
+                color = Color.Transparent,
+                contentColor = colors.onSurface,
             ) {
-                Column {
+                Column(Modifier.padding(top = statusBarInset).onSizeChanged { headerHeight = it.height }) {
                     controls()
                     HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
                 }
@@ -464,7 +486,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
         Column(layout) {
             controls()
             CatalogGrid(
-                state, gateway, canOpen, columns = GridCells.Fixed(4), autoLoad = false,
+                state, gateway, canOpen, columns = 4, autoLoad = false,
                 modifier = Modifier.weight(1f), onReauthenticate = onReauthenticate,
                 bottomPadding = bottomPadding, openingAlbum = openingAlbum, onOpen = onOpen,
             )
@@ -496,15 +518,15 @@ private fun FavoriteFolderTabs(options: List<Pair<Long, String>>, selected: Long
 }
 
 @Composable
-private fun discoverHeaderBackdrop(headerHeight: Int): Modifier {
-    if (!canBlurBackdrop || headerHeight <= 0) return Modifier
+private fun discoverHeaderBackdrop(headerHeight: Dp): Modifier {
+    if (!canBlurBackdrop || headerHeight <= 0.dp) return Modifier
     val content = rememberGraphicsLayer()
     val backdrop = rememberGraphicsLayer()
     val background = MaterialTheme.colorScheme.background
     return Modifier.drawWithCache {
-        val clipBottom = headerHeight.toFloat().coerceAtMost(size.height)
-        val sampleSize = IntSize(size.width.toInt(), minOf(size.height.toInt(), headerHeight + 36.dp.roundToPx()))
-        val radius = 18.dp.toPx()
+        val clipBottom = headerHeight.toPx().coerceAtMost(size.height)
+        val sampleSize = IntSize(size.width.toInt(), minOf(size.height.toInt(), clipBottom.toInt() + 36.dp.roundToPx()))
+        val radius = 14.dp.toPx()
         backdrop.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
         onDrawWithContent {
             if (sampleSize.width <= 0 || sampleSize.height <= 0) {
@@ -524,7 +546,7 @@ private fun discoverHeaderBackdrop(headerHeight: Int): Modifier {
 
 @Composable
 internal fun CatalogGrid(
-    state: CatalogState, gateway: ReaderGateway, canOpen: Boolean, columns: GridCells,
+    state: CatalogState, gateway: ReaderGateway, canOpen: Boolean, columns: Int,
     autoLoad: Boolean, modifier: Modifier = Modifier, horizontalPadding: Dp = jasmineGutter,
     onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp, topPadding: Dp = 0.dp,
     openingAlbum: Long? = null,
@@ -535,12 +557,8 @@ internal fun CatalogGrid(
     val discover = autoLoad && !weekly
     val listingAlpha = animateFloatAsState(if (empty) 0f else 1f, tween(150), label = "Catalog reveal")
     if (empty) {
-        if (discover && !state.failed && (state.loading || state.hasMore)) {
-            if (loadingHasWaited(120)) {
-                DiscoverGridSkeleton(modifier, horizontalPadding, topPadding, bottomPadding)
-            } else {
-                Box(modifier.fillMaxSize())
-            }
+        if (!state.failed && (state.loading || (discover && state.hasMore))) {
+            CatalogGridSkeleton(columns, modifier, horizontalPadding, topPadding, bottomPadding)
             return
         }
         Box(modifier.fillMaxWidth().fillMaxHeight().padding(top = topPadding, bottom = bottomPadding), contentAlignment = Alignment.Center) {
@@ -582,7 +600,7 @@ internal fun CatalogGrid(
     val gridModifier = modifier.fillMaxWidth().graphicsLayer { alpha = listingAlpha.value }
         .onGloballyPositioned { if (returned?.images?.isNotEmpty() == true) gateway.releaseCovers(returned) }
     LazyVerticalGrid(
-        columns = columns,
+        columns = GridCells.Fixed(columns),
         state = state.gridState,
         modifier = if (autoLoad) gridModifier.nestedScroll(pagingScroll) else gridModifier,
         contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding, top = topPadding + 4.dp, bottom = 18.dp + bottomPadding),
@@ -621,7 +639,7 @@ internal fun CatalogGrid(
                     if (openingAlbum == item.id && loadingHasWaited(150)) {
                         Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center) {
-                            JasmineLoadingArc("正在打开${item.title}", 16.dp, delayMillis = 0)
+                            JasmineLoadingLine("正在打开${item.title}", 24.dp, delayMillis = 0)
                         }
                     }
                 }
@@ -639,7 +657,7 @@ internal fun CatalogGrid(
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Box(Modifier.fillMaxWidth().heightIn(min = 60.dp), contentAlignment = Alignment.Center) {
                     if (discover) {
-                        if (state.loading) JasmineLoadingArc("正在加载下一页列表", 16.dp)
+                        if (state.loading) JasmineLoadingLine("正在加载下一页列表", 24.dp)
                     } else if (state.loading || !autoLoad || retryFooter) {
                         CatalogLoadStatus(state, onReauthenticate)
                     }
@@ -650,28 +668,26 @@ internal fun CatalogGrid(
 }
 
 @Composable
-private fun DiscoverGridSkeleton(modifier: Modifier, horizontal: Dp, top: Dp, bottom: Dp) {
-    val colors = MaterialTheme.colorScheme
-    val pulse = rememberInfiniteTransition(label = "Catalog skeleton").animateFloat(
-        initialValue = 0.74f, targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse), label = "Skeleton opacity",
-    )
-    val lineHeight = with(LocalDensity.current) { MaterialTheme.typography.labelLarge.lineHeight.toDp() }
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(4), userScrollEnabled = false,
-        modifier = modifier.fillMaxSize().graphicsLayer { alpha = pulse.value }
-            .semantics { contentDescription = "正在加载发现列表" },
-        contentPadding = PaddingValues(start = horizontal, end = horizontal, top = top + 4.dp, bottom = bottom + 18.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        items(12) {
-            Column {
-                Box(Modifier.fillMaxWidth().aspectRatio(0.79f)
-                    .background(colors.surfaceContainerHigh, RoundedCornerShape(9.dp)))
-                Box(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 3.dp).height(lineHeight),
-                    contentAlignment = Alignment.CenterStart) {
-                    Box(Modifier.fillMaxWidth(0.64f).height(8.dp)
-                        .background(colors.surfaceContainerHighest, RoundedCornerShape(4.dp)))
+internal fun CatalogGridSkeleton(
+    columns: Int, modifier: Modifier, horizontal: Dp, top: Dp, bottom: Dp,
+    description: String = "正在加载作品",
+) {
+    val titleHeight = with(LocalDensity.current) { MaterialTheme.typography.labelLarge.lineHeight.toDp() }
+    JasmineLoadingSurface(description, modifier.fillMaxSize()
+        .padding(start = horizontal, end = horizontal, top = top + 4.dp, bottom = bottom + 18.dp)) { brush ->
+        val gap = 8.dp.toPx()
+        val coverWidth = ((size.width - gap * (columns - 1)) / columns).coerceAtLeast(0f)
+        val coverHeight = coverWidth / 0.79f
+        val rowHeight = coverHeight + (23.dp + titleHeight).toPx()
+        val titleTop = coverHeight + 6.dp.toPx() + (titleHeight.toPx() - 8.dp.toPx()) / 2
+        clipRect {
+            for (row in 0 until 4) {
+                val y = row * rowHeight
+                if (y >= size.height) break
+                for (column in 0 until columns) {
+                    val x = column * (coverWidth + gap)
+                    drawRoundRect(brush, Offset(x, y), Size(coverWidth, coverHeight), CornerRadius(9.dp.toPx()))
+                    drawRoundRect(brush, Offset(x, y + titleTop), Size(coverWidth * 0.64f, 8.dp.toPx()), CornerRadius(4.dp.toPx()))
                 }
             }
         }
@@ -681,7 +697,7 @@ private fun DiscoverGridSkeleton(modifier: Modifier, horizontal: Dp, top: Dp, bo
 @Composable
 private fun CatalogLoadStatus(state: CatalogState, onReauthenticate: (() -> Unit)?) {
     when {
-        state.loading -> JasmineRetryLoading()
+        state.loading -> JasmineLoadingLine("正在加载下一页列表")
         state.loginRequired && onReauthenticate != null -> {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("收藏需要重新登录", color = MaterialTheme.colorScheme.onSurfaceVariant)

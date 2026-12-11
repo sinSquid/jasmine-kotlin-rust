@@ -11,29 +11,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
-internal data class ReaderPreload(val ahead: Int = 0, val behind: Int = 0) {
-    val enabled get() = ahead != 0 || behind != 0
+internal data class ReaderPreload(val previous: Int = 0, val next: Int = 0) {
+    val enabled get() = previous != 0 || next != 0
 
-    fun encode(): String = JSONObject().put("ahead", ahead).put("behind", behind).toString()
+    // Preserve existing values for the first and second settings respectively.
+    fun encode(): String = JSONObject().put("ahead", previous).put("behind", next).toString()
 
-    fun pagesAround(visible: IntRange, pageCount: Int, forward: Boolean): List<Int> {
-        val after = if (forward) ahead else behind
-        val before = if (forward) behind else ahead
-        val later = (visible.last + 1)..minOf(visible.last + after, pageCount - 1)
-        val earlier = (visible.first - 1) downTo maxOf(0, visible.first - before)
-        return if (forward) later.toList() + earlier else earlier.toList() + later
+    fun pagesAround(visible: IntRange, pageCount: Int): List<Int> {
+        val earlier = (visible.first - 1) downTo maxOf(0, visible.first - previous)
+        val later = (visible.last + 1)..minOf(visible.last + next, pageCount - 1)
+        return earlier.toList() + later
     }
 
     companion object {
         const val key = "reader_preload"
-        val aheadOptions = listOf(0, 1, 3, 5, 9)
-        val behindOptions = listOf(0, 3, 5, 8, 12, 15)
+        val previousOptions = listOf(0, 1, 3, 5, 9)
+        val nextOptions = listOf(0, 3, 5, 8, 12, 15)
 
         fun decode(raw: String?): ReaderPreload = runCatching {
             val json = JSONObject(raw ?: "{}")
             ReaderPreload(
-                json.optInt("ahead").takeIf { it in aheadOptions } ?: 0,
-                json.optInt("behind").takeIf { it in behindOptions } ?: 0,
+                previous = json.optInt("ahead").takeIf { it in previousOptions } ?: 0,
+                next = json.optInt("behind").takeIf { it in nextOptions } ?: 0,
             )
         }.getOrDefault(ReaderPreload())
     }
@@ -42,11 +41,11 @@ internal data class ReaderPreload(val ahead: Int = 0, val behind: Int = 0) {
 @Composable
 internal fun ReaderPreloadSettings(preload: ReaderPreload, enabled: Boolean, onChange: (ReaderPreload) -> Unit) {
     SettingsGroup("图片预加载") {
-        PreloadSelect("前方（M）", ReaderPreload.aheadOptions, preload.ahead, enabled) {
-            if (it != preload.ahead) onChange(preload.copy(ahead = it))
+        PreloadSelect("prev(上)", ReaderPreload.previousOptions, preload.previous, enabled) {
+            if (it != preload.previous) onChange(preload.copy(previous = it))
         }
-        PreloadSelect("反方向（N）", ReaderPreload.behindOptions, preload.behind, enabled) {
-            if (it != preload.behind) onChange(preload.copy(behind = it))
+        PreloadSelect("next(下)", ReaderPreload.nextOptions, preload.next, enabled) {
+            if (it != preload.next) onChange(preload.copy(next = it))
         }
     }
 }
@@ -56,6 +55,6 @@ private fun PreloadSelect(label: String, options: List<Int>, selected: Int, enab
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         JasmineSelect(options.map { it to if (it == 0) "0 张（关闭）" else "$it 张" },
-            selected, enabled = enabled, onSelect = onSelect)
+            selected, enabled = enabled, spacing = JasmineSelectSpacing.Compact, onSelect = onSelect)
     }
 }

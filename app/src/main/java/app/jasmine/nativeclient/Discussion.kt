@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
@@ -15,7 +16,6 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -32,6 +32,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -141,13 +144,15 @@ internal fun Discussion(
                         reply?.let { item -> TextButton(onClick = { reply = null }) { Text("回复 ${item.user} · 取消") } }
                         OutlinedTextField(draft, { draft = it.take(3000) }, modifier = Modifier.fillMaxWidth(),
                             label = { Text("评论内容") }, minLines = 1, maxLines = 3, enabled = !sending)
-                        Button(enabled = !sending && draft.isNotBlank(), onClick = ::sendComment) { Text("提交评论") }
+                        Button(enabled = !sending && draft.isNotBlank(), onClick = ::sendComment) {
+                            JasmineActionLabel("提交评论", sending && !login, "正在提交评论")
+                        }
                     }
                 }
                 if (postStatus.isNotEmpty()) Text(postStatus)
             }
             when {
-                loading -> item { CircularProgressIndicator(Modifier.padding(12.dp)) }
+                loading -> item { DiscussionSkeleton() }
                 failed -> item { TextButton(onClick = { attempt++ }) { Text("评论加载失败，重试") } }
                 threads.isEmpty() -> item { Text("暂无评论") }
                 else -> {
@@ -215,7 +220,7 @@ internal fun Discussion(
                         catch (_: Exception) { postStatus = "网页登录失败，请检查线路或账号。" }
                         finally { sending = false; password = "" }
                     }
-                }) { Text("登录网页端") }
+                }) { JasmineActionLabel("登录网页端", sending, "正在登录网页端") }
             },
         ) {
             OutlinedTextField(website, { website = it }, label = { Text("网页线路 HTTPS 地址") },
@@ -237,4 +242,17 @@ private fun addComments(item: JSONObject, rows: MutableList<CommentLine>, depth:
         item.optString("spoiler") == "2" || item.optBoolean("is_spoiler"))
     val replies = item.optJSONArray("replys") ?: return
     for (index in 0 until replies.length()) replies.optJSONObject(index)?.let { addComments(it, rows, depth + 1) }
+}
+
+
+@Composable
+private fun DiscussionSkeleton() {
+    JasmineLoadingSurface("正在加载评论", Modifier.fillMaxWidth().height(204.dp)) { brush ->
+        for (row in 0 until 3) {
+            val y = row * 68.dp.toPx() + 8.dp.toPx()
+            drawCircle(brush, radius = 16.dp.toPx(), center = Offset(16.dp.toPx(), y + 16.dp.toPx()))
+            drawRoundRect(brush, Offset(40.dp.toPx(), y + 10.dp.toPx()), Size(size.width * 0.24f, 10.dp.toPx()), CornerRadius(4.dp.toPx()))
+            drawRoundRect(brush, Offset(0f, y + 40.dp.toPx()), Size(size.width * (0.76f - row * 0.08f), 10.dp.toPx()), CornerRadius(4.dp.toPx()))
+        }
+    }
 }

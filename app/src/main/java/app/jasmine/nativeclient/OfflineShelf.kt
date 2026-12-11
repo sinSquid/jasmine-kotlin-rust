@@ -2,36 +2,49 @@ package app.jasmine.nativeclient
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -48,6 +61,7 @@ internal fun OfflineShelf(
     account: Long,
     busy: Boolean,
     open: (DownloadEntry) -> Unit,
+    openDetails: (Long) -> Unit,
     retry: (DownloadKey) -> Unit,
     delete: suspend (List<DownloadKey>) -> Unit,
     bottomPadding: Dp,
@@ -58,7 +72,15 @@ internal fun OfflineShelf(
     // TODO: Restore the shelf import and export entries when file transfers are requested again.
     val books = remember(entries) { entries.groupBy { it.key.album }.values.toList() }
     val scope = rememberCoroutineScope()
-    var expandedBooks by remember(account) { mutableStateOf(emptySet<Long>()) }
+    val listState = rememberLazyListState()
+    var expandedBooks by rememberSaveable(account) { mutableStateOf(longArrayOf()) }
+    val viewConfiguration = LocalViewConfiguration.current
+    val coverViewConfiguration = remember(viewConfiguration) {
+        object : ViewConfiguration by viewConfiguration {
+            // Keep the narrow cover's hit area out of the surrounding gaps.
+            override val minimumTouchTargetSize = DpSize.Zero
+        }
+    }
     var removal by remember(account) { mutableStateOf<OfflineRemoval?>(null) }
     var deleting by remember(account) { mutableStateOf(false) }
     var failed by remember(account) { mutableStateOf(false) }
@@ -86,7 +108,9 @@ internal fun OfflineShelf(
                         scope.launch {
                             try {
                                 delete(entriesToDelete.map { it.key })
-                                if (removing.entireBook) expandedBooks = expandedBooks - entriesToDelete.first().key.album
+                                if (removing.entireBook) {
+                                    expandedBooks = expandedBooks.filterNot { it == entriesToDelete.first().key.album }.toLongArray()
+                                }
                                 removal = null
                             } catch (canceled: CancellationException) {
                                 throw canceled
@@ -99,7 +123,7 @@ internal fun OfflineShelf(
                     },
                     enabled = !deleting,
                     colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
-                ) { Text(if (deleting) "删除中" else "确认删除") }
+                ) { JasmineActionLabel("确认删除", deleting, "正在删除离线章节") }
             },
         )
     }
@@ -118,6 +142,7 @@ internal fun OfflineShelf(
     }
 
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 12.dp + bottomPadding),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -129,15 +154,28 @@ internal fun OfflineShelf(
             item(key = "book:$albumId") {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(
-                        Modifier.weight(1f).clickable(role = Role.Button, onClickLabel = if (expanded) "收起章节" else "展开章节") {
-                            expandedBooks = if (expanded) expandedBooks - albumId else expandedBooks + albumId
-                        }.semantics { stateDescription = if (expanded) "已展开" else "已折叠" }.padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        Modifier.weight(1f).padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         JasmineIcon(JasmineGlyph.Next, Modifier.size(16.dp).rotate(if (expanded) 90f else 0f),
                             color = colors.onSurfaceVariant)
-                        BookCover(albumId, gateway, Modifier.size(38.dp, 50.dp), size = IntSize(150, 200))
-                        Column(Modifier.weight(1f)) {
+                        Spacer(Modifier.width(8.dp))
+                        CompositionLocalProvider(LocalViewConfiguration provides coverViewConfiguration) {
+                            Box(Modifier.size(38.dp, 50.dp)
+                                .clickable(enabled = canAct, role = Role.Button) { openDetails(albumId) }
+                                .semantics { contentDescription = "查看 ${book.albumTitle} 详情" }) {
+                                BookCover(albumId, gateway, Modifier.matchParentSize(), size = IntSize(150, 200))
+                            }
+                        }
+                        Spacer(Modifier.width(16.dp))
+                        Column(
+                            Modifier.weight(1f).heightIn(min = 50.dp)
+                                .clickable(role = Role.Button, onClickLabel = if (expanded) "收起章节" else "展开章节") {
+                                    expandedBooks = if (expanded) expandedBooks.filterNot { it == albumId }.toLongArray()
+                                    else expandedBooks + albumId
+                                }.semantics { stateDescription = if (expanded) "已展开" else "已折叠" },
+                            verticalArrangement = Arrangement.Center,
+                        ) {
                             Text(book.albumTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("已下载 $downloaded / ${chapters.size} 章", color = colors.onSurfaceVariant,
@@ -155,14 +193,31 @@ internal fun OfflineShelf(
                     "ready" -> "已下载"
                     "failed" -> "下载失败"
                     "account" -> "请切回任务所属账号或线路"
-                    "running" -> "下载中"
-                    else -> "等待下载"
+                    else -> null
                 }
                 Row(Modifier.fillMaxWidth().padding(start = 24.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
                         Text(chapter.chapterTitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodyMedium)
-                        Text(stateLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                        if (stateLabel != null) {
+                            Text(stateLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                        } else {
+                            Box(Modifier.height(16.dp), contentAlignment = Alignment.CenterStart) {
+                                when {
+                                    chapter.total > 0 -> LinearProgressIndicator(
+                                        progress = { (chapter.downloadedPages.toFloat() / chapter.total).coerceIn(0f, 1f) },
+                                        modifier = Modifier.width(80.dp).height(3.dp).semantics {
+                                            stateDescription = "已下载 ${chapter.downloadedPages} / ${chapter.total} 页"
+                                        },
+                                        drawStopIndicator = {},
+                                    )
+                                    chapter.state == "running" -> JasmineLoadingLine("正在准备下载")
+                                    else -> JasmineIcon(JasmineGlyph.Download, Modifier.size(12.dp).semantics {
+                                        contentDescription = "等待下载"
+                                    }, color = colors.onSurfaceVariant)
+                                }
+                            }
+                        }
                     }
                     if (chapter.state == "ready") {
                         ShelfIconButton(JasmineGlyph.ReadOffline, "离线阅读 ${chapter.chapterTitle}", canAct) { open(chapter) }

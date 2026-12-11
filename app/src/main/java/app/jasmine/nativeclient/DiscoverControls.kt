@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -184,7 +183,7 @@ internal fun DiscoverWeeklyPanel(
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 when {
                     state.failed -> JasmineRetryButton("筛选条件", onRetry = state::loadOptions)
-                    state.loading -> JasmineRetryLoading()
+                    state.loading -> CatalogGridSkeleton(3, Modifier, 10.dp, 110.dp, 0.dp, "正在加载每周必看")
                     else -> Text("暂无专题")
                 }
             }
@@ -194,7 +193,7 @@ internal fun DiscoverWeeklyPanel(
                 DiscoverWeeklySelect("类型", state.topics, state.topic, state::selectTopic)
                 CatalogGrid(
                     state = catalog, gateway = gateway, canOpen = canOpen && state.isOpen,
-                    columns = GridCells.Fixed(3), autoLoad = true, horizontalPadding = 0.dp,
+                    columns = 3, autoLoad = true, horizontalPadding = 0.dp,
                     modifier = Modifier.weight(1f).padding(top = 6.dp), onOpen = onOpen,
                 )
             }

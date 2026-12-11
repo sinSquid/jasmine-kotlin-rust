@@ -86,7 +86,7 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, sa
                     catch (_: Exception) { failed = true }
                     finally { busy = false }
                 }
-            }) { Text("保存") }
+            }) { JasmineActionLabel("保存", busy, "正在保存阅读设置") }
         },
     ) {
         Text("主题")

@@ -2,6 +2,8 @@ package app.jasmine.nativeclient
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -168,9 +170,9 @@ internal fun DailyCheckInCard(state: DailyCheckIn) {
     val typography = MaterialTheme.typography
     val canSign = state.loggedIn && state.auto != null && !state.busy && !state.signed
     val toggleEnabled = state.loggedIn && state.auto != null && !state.saving
+    val waiting = state.loggedIn && (state.auto == null || state.busy)
     val subtitle = when {
         !state.loggedIn -> "登录后可签到"
-        state.auto == null || state.busy -> "正在查询签到状态…"
         state.signed -> state.message.takeUnless { it == "今日已签到" }.orEmpty()
         state.message.isNotEmpty() -> state.message
         else -> "今日待签到"
@@ -193,7 +195,11 @@ internal fun DailyCheckInCard(state: DailyCheckIn) {
                     color = if (accent) colors.primary else colors.onSurfaceVariant)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(if (state.signed) "今日已签到" else "每日签到", style = typography.titleMedium)
-                    if (subtitle.isNotEmpty()) {
+                    if (waiting) {
+                        Box(Modifier.height(16.dp), contentAlignment = Alignment.CenterStart) {
+                            JasmineLoadingLine("正在处理签到", width = 34.dp)
+                        }
+                    } else if (subtitle.isNotEmpty()) {
                         Text(subtitle, color = colors.onSurfaceVariant, style = typography.bodySmall)
                     }
                 }

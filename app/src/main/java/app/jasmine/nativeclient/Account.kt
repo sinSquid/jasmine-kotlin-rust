@@ -39,7 +39,7 @@ import org.json.JSONObject
 
 internal enum class LoginStatus(val label: String) {
     SignedOut("登录账号"),
-    Checking("正在验证登录"),
+    Checking("账号状态"),
     Authenticated("已登录"),
     Expired("登录已失效"),
     Unverified("登录状态待验证"),
@@ -184,7 +184,7 @@ internal fun AccountDialog(
 
         if (switching) {
             Button(onClick = ::submit, enabled = canLogin, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text(if (busy) "登录中…" else "登录")
+                JasmineActionLabel("登录", busy, "正在登录")
             }
             if (session != null) {
                 TextButton(

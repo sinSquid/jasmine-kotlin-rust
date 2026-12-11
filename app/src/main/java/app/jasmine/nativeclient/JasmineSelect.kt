@@ -6,7 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,7 +39,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 private val selectOptionHeight = 48.dp
-private val selectMenuHeight = selectOptionHeight * 6 + 16.dp
+
+internal enum class JasmineSelectSpacing(val gap: Dp) {
+    Compact(3.dp), Normal(6.dp), Relaxed(8.dp),
+}
 
 @Composable
 internal fun <T> JasmineSelect(
@@ -49,12 +54,14 @@ internal fun <T> JasmineSelect(
     expanded: Boolean? = null,
     onExpandedChange: (Boolean) -> Unit = {},
     anchor: (@Composable (label: String, enabled: Boolean, onOpen: () -> Unit) -> Unit)? = null,
+    spacing: JasmineSelectSpacing = JasmineSelectSpacing.Normal,
     onSelect: (T) -> Unit,
 ) {
     var localExpanded by remember { mutableStateOf(false) }
     val canOpen = enabled && options.isNotEmpty()
     val label = options.firstOrNull { it.first == selected }?.second ?: options.firstOrNull()?.second ?: "—"
     val colors = MaterialTheme.colorScheme
+    val selectMenuHeight = selectOptionHeight * 6 + spacing.gap * 5 + 16.dp
     val shape = RoundedCornerShape(14.dp)
     val fill = Brush.linearGradient(
         listOf(lerp(colors.surface, colors.primary, 0.08f).copy(alpha = 0.92f),
@@ -101,7 +108,8 @@ internal fun <T> JasmineSelect(
             shadowElevation = 0.dp,
             border = BorderStroke(1.dp, colors.outlineVariant),
         ) {
-            for ((value, title) in options) {
+            options.forEachIndexed { index, (value, title) ->
+                if (index > 0) Spacer(Modifier.height(spacing.gap))
                 val active = value == selected
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 6.dp).heightIn(min = selectOptionHeight)

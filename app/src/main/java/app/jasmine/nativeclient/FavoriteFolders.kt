@@ -106,7 +106,7 @@ internal fun FavoriteFolderManager(
             actions = { dismiss ->
                 TextButton(enabled = !busy, onClick = dismiss) { Text("取消") }
                 Button(enabled = !busy && name.isNotBlank(), onClick = { act("rename", edit.first, name.trim()) }) {
-                    Text("保存")
+                    JasmineActionLabel("保存", busy, "正在重命名收藏夹")
                 }
             },
         ) {
@@ -120,7 +120,9 @@ internal fun FavoriteFolderManager(
                 TextButton(enabled = !busy, onClick = dismiss) { Text("取消") }
                 Button(enabled = !busy, onClick = { act("delete", remove.first, null) },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError)) { Text("确认删除") }
+                        contentColor = MaterialTheme.colorScheme.onError)) {
+                    JasmineActionLabel("确认删除", busy, "正在删除收藏夹")
+                }
             },
         )
         else -> JasmineDialog(
@@ -137,7 +139,7 @@ internal fun FavoriteFolderManager(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { submit() }))
                     if (busy) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                        JasmineLoadingArc("正在保存收藏夹", 16.dp)
+                        JasmineLoadingLine("正在保存收藏夹", 24.dp)
                     } else ShelfIconButton(JasmineGlyph.Check, "保存收藏夹", name.isNotBlank(), onClick = submit)
                     ShelfIconButton(JasmineGlyph.Close, "取消新建收藏夹", !busy) {
                         keyboard?.hide()

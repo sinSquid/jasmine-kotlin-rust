@@ -65,7 +65,6 @@ import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -240,7 +239,7 @@ class MainActivity : ComponentActivity() {
                     if (saved == null) {
                         Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.Center) {
                             val bitmap = splash
-                            if (bitmap == null) CircularProgressIndicator()
+                            if (bitmap == null) JasmineLoadingLine("正在启动", width = 44.dp)
                             else Image(bitmap.asImageBitmap(), contentDescription = "启动图", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                         }
                     } else {
@@ -366,6 +365,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var searchOpen by remember { mutableStateOf(false) }
     var postingComment by remember { mutableStateOf(false) }
     val albumUiState = rememberSaveableStateHolder()
+    val offlineShelfUiState = rememberSaveableStateHolder()
     val handleVolume = (chapter != null || offline != null) && display.volumeKeys
     DisposableEffect(handleVolume) {
         setVolumeReads(handleVolume)
@@ -423,7 +423,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     LaunchedEffect(busy) {
         showBusy = false
         if (busy) {
-            delay(140)
+            delay(150)
             showBusy = true
         }
     }
@@ -448,8 +448,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     fun toggleFavorite(albumId: Long) {
         if (loginStatus == LoginStatus.Expired || loginStatus == LoginStatus.Checking) {
-            val message = if (loginStatus == LoginStatus.Expired) "登录已失效，请重新登录" else "正在验证登录"
-            toast.show(message)
+            if (loginStatus == LoginStatus.Expired) toast.show("登录已失效，请重新登录")
             return
         }
         val now = SystemClock.elapsedRealtime()
@@ -575,6 +574,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         onDispose { onReadingChanged(false) }
     }
     val loadingVisible = busy && showBusy && openingFavorite == null
+    val discoverUnderStatusBar = overview && tab == MainTab.Discover
+    val topInset = insets.calculateTopPadding()
     val bottomInset = insets.calculateBottomPadding()
     val direction = LocalLayoutDirection.current
     val density = LocalDensity.current
@@ -585,7 +586,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         val blurRadius = maxOf(modalBlur, if (loadingVisible) 18.dp else 0.dp)
         val blur = if (canBlurBackdrop && blurRadius > 0.dp) Modifier.blur(blurRadius) else Modifier
         val pageInsets = if (reading) Modifier else Modifier.padding(
-            start = insets.calculateStartPadding(direction), top = insets.calculateTopPadding(),
+            start = insets.calculateStartPadding(direction), top = if (discoverUnderStatusBar) 0.dp else topInset,
             end = insets.calculateEndPadding(direction),
         )
         Box(Modifier.fillMaxSize().then(pageInsets).then(blur)) {
@@ -655,8 +656,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             JasmineTab("收藏", showFavorites, onClick = {
                                 if (account == null) onAccount()
                                 else if (loginStatus == LoginStatus.Expired) onReauthenticateFavorites()
-                                else if (loginStatus == LoginStatus.Checking) toast.show("正在验证登录")
-                                else {
+                                else if (loginStatus != LoginStatus.Checking) {
                                     showFavorites = true
                                     if (favorites.items.isEmpty() && !favoritesNeedRefresh) favorites.fetch()
                                 }
@@ -679,16 +679,20 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 },
                                 onReauthenticate = onReauthenticateFavorites)
                         } else {
-                            OfflineShelf(offlineStore, gateway, account?.uid ?: 0L, busy, open = { entry ->
-                                load {
-                                    val local = withContext(Dispatchers.IO) { offlineStore.open(entry) }
-                                    val saved = progress.recent(account?.uid)
-                                    startPage = saved?.takeIf { it.albumId == entry.key.album && it.chapterId == entry.key.chapter }?.page ?: 0
-                                    chapterOpenedAt = SystemClock.elapsedRealtime()
-                                    offline = entry to local
-                                }
-                            }, retry = { key -> submitDownload { downloads.retry(key) } }, delete = downloads::delete,
-                                bottomPadding = navigationHeight)
+                            val shelfAccount = account?.uid ?: 0L
+                            offlineShelfUiState.SaveableStateProvider(shelfAccount) {
+                                OfflineShelf(offlineStore, gateway, shelfAccount, busy, open = { entry ->
+                                    load {
+                                        val local = withContext(Dispatchers.IO) { offlineStore.open(entry) }
+                                        val saved = progress.recent(account?.uid)
+                                        startPage = saved?.takeIf { it.albumId == entry.key.album && it.chapterId == entry.key.chapter }?.page ?: 0
+                                        chapterOpenedAt = SystemClock.elapsedRealtime()
+                                        offline = entry to local
+                                    }
+                                }, openDetails = { openWork(it) },
+                                    retry = { key -> submitDownload { downloads.retry(key) } }, delete = downloads::delete,
+                                    bottomPadding = navigationHeight)
+                            }
                         }
                     }
                     overview && tab == MainTab.History -> {
@@ -744,16 +748,18 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                         else -> account?.username.orEmpty()
                                     }
                                     SettingsRow(loginStatus.label, detail, JasmineGlyph.Account,
-                                        !busy && loginStatus != LoginStatus.Checking, onAccount)
+                                        !busy && loginStatus != LoginStatus.Checking,
+                                        waiting = "正在验证登录".takeIf { loginStatus == LoginStatus.Checking },
+                                        onClick = onAccount)
                                     HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
                                     DailyCheckInCard(checkIn)
                                 }
                             }
                             item {
                                 SettingsGroup("应用") {
-                                    SettingsRow("网络设置", "API 与图源线路、阅读缓存", JasmineGlyph.Network, !busy, onNetworkSettings)
+                                    SettingsRow("网络设置", "API 与图源线路、阅读缓存", JasmineGlyph.Network, !busy, onClick = onNetworkSettings)
                                     HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                                    SettingsRow("应用与阅读设置", "主题、阅读模式与音量键", JasmineGlyph.Settings, !busy, onDisplaySettings)
+                                    SettingsRow("应用与阅读设置", "主题、阅读模式与音量键", JasmineGlyph.Settings, !busy, onClick = onDisplaySettings)
                                 }
                             }
                             item {
@@ -768,7 +774,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                     }
                     else -> {
                         CatalogScreen(catalog, gateway, canOpen = !busy, bottomPadding = navigationHeight,
-                            onSearch = { searchOpen = true }, onOpen = ::openWork)
+                            statusBarInset = topInset, onSearch = { searchOpen = true }, onOpen = ::openWork)
                     }
                 }
             }
@@ -822,7 +828,6 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
     val preloadActive = preload.enabled && preloadPage != null
     var hasDrawnPage by remember(source) { mutableStateOf(false) }
     var preloadWindow by remember(source, display.layout, display.direction) { mutableStateOf<IntRange?>(null) }
-    var readingForward by remember(source, display.layout, display.direction) { mutableStateOf(true) }
     val controlInsets = WindowInsets.systemBarsIgnoringVisibility
         .union(WindowInsets.displayCutout).union(WindowInsets.systemGestures)
     val density = LocalDensity.current
@@ -842,18 +847,13 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
         visiblePage = index
         onPosition(index)
     }
-    fun trackPreloadWindow(window: IntRange) {
-        val previous = preloadWindow
-        if (previous != null && previous.first != window.first) readingForward = window.first > previous.first
-        preloadWindow = window
-    }
     LaunchedEffect(source, preload, preloadActive) {
         val fetchPage = preloadPage ?: return@LaunchedEffect
         if (!preload.enabled) return@LaunchedEffect
         val prepared = mutableSetOf<Int>()
         snapshotFlow {
             val window = preloadWindow
-            if (hasDrawnPage && !showChapters && window != null) preload.pagesAround(window, pageCount, readingForward)
+            if (hasDrawnPage && !showChapters && window != null) preload.pagesAround(window, pageCount)
             else emptyList()
         }.collectLatest { candidates ->
             for (page in candidates) {
@@ -932,7 +932,7 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
                     LaunchedEffect(pages, batch, pageCount) {
                         snapshotFlow { pages.currentPage }.collect { group ->
                             val first = group * batch
-                            trackPreloadWindow(first until minOf(first + batch, pageCount))
+                            preloadWindow = first until minOf(first + batch, pageCount)
                         }
                     }
                 }
@@ -972,7 +972,7 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
                         snapshotFlow {
                             val items = position.layoutInfo.visibleItemsInfo
                             (items.minOfOrNull { it.index } ?: pageAtEntry)..(items.maxOfOrNull { it.index } ?: pageAtEntry)
-                        }.collect(::trackPreloadWindow)
+                        }.collect { preloadWindow = it }
                     }
                 }
                 LaunchedEffect(showChapters) { if (showChapters) position.stopScroll() }
@@ -1019,10 +1019,12 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
             JasmineGlass(Modifier.align(Alignment.TopCenter).fillMaxWidth(),
                 shape = RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)) {
                 Row(Modifier.fillMaxWidth()
-                    .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                    .heightIn(min = 48.dp).padding(end = 16.dp),
+                    .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal))
+                    .heightIn(min = 40.dp).padding(end = 16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    BackIcon { if (zoom != null || stripZoom > 1f) readerBack() else onBack() }
+                    Box(Modifier.height(40.dp), contentAlignment = Alignment.Center) {
+                        BackIcon { if (zoom != null || stripZoom > 1f) readerBack() else onBack() }
+                    }
                     Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1170,7 +1172,7 @@ private fun ReaderChapterSheet(
                         Text(item.title, Modifier.weight(1f).padding(vertical = 8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
                         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                             when (item.id) {
-                                loadingId -> JasmineLoadingArc("正在打开${item.title}", 16.dp)
+                                loadingId -> JasmineLoadingLine("正在打开${item.title}", 24.dp)
                                 failedId -> JasmineRetryIcon("重试切章：${item.title}") { select(item, dismiss) }
                                 currentChapterId -> Surface(shape = RoundedCornerShape(50), color = colors.primaryContainer) {
                                     Text("当前", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1356,9 +1358,9 @@ private fun PageCell(
                 }
             }
         }
-        AnimatedVisibility(showLoading, Modifier.align(Alignment.Center),
+        AnimatedVisibility(showLoading, Modifier.matchParentSize(),
             enter = fadeIn(tween(100)), exit = fadeOut(tween(120))) {
-            JasmineLoadingArc("正在加载第 ${index + 1} 页", 16.dp, delayMillis = 0)
+            JasmineImageLoading("正在加载第 ${index + 1} 页")
         }
     }
 }
