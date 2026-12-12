@@ -8,11 +8,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -71,22 +75,36 @@ internal fun DetailPagination(page: Int, total: Int, onPage: (Int) -> Unit, enab
             layout = ModalLayout(width = ModalSize.Fraction(0.8f), height = ModalSize.Fixed(600.dp),
                 maxWidth = null, maxHeight = null, contentPadding = PaddingValues(12.dp)),
         ) { dismiss ->
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(78.dp),
-                state = rememberLazyGridState(initialFirstVisibleItemIndex = (page - 1).coerceIn(0, total - 1)),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                items(total) { index ->
-                    val target = index + 1
-                    val current = target == page
-                    TextButton(
-                        enabled = enabled,
-                        onClick = { dismiss(); if (!current) onPage(target) },
-                        colors = ButtonDefaults.textButtonColors(containerColor =
-                            if (current) MaterialTheme.colorScheme.primaryContainer else Color.Transparent),
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                    ) {
-                        Text("${target} 页", fontWeight = if (current) FontWeight.Bold else FontWeight.Normal)
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val columns = (maxWidth / 78.dp).toInt().coerceAtLeast(1)
+                val colors = MaterialTheme.colorScheme
+                val shape = RoundedCornerShape(8.dp)
+                val rows = pageCountFor(total, columns)
+                LazyColumn(state = rememberLazyListState(initialFirstVisibleItemIndex =
+                    ((page - 1).coerceAtLeast(0) / columns).coerceAtMost(rows - 1))) {
+                    items(rows) { row ->
+                        Row(Modifier.fillMaxWidth()) {
+                            repeat(columns) { column ->
+                                val index = row.toLong() * columns + column
+                                if (index < total) {
+                                    val target = index.toInt() + 1
+                                    val current = target == page
+                                    Box(
+                                        Modifier.weight(1f).heightIn(min = 48.dp).clip(shape)
+                                            .background(if (current) colors.primaryContainer else Color.Transparent)
+                                            .selectable(selected = current, enabled = enabled, role = Role.Button) {
+                                                dismiss()
+                                                if (!current) onPage(target)
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text("$target 页", style = MaterialTheme.typography.labelLarge,
+                                            color = if (current) colors.onPrimaryContainer else colors.onSurface,
+                                            fontWeight = if (current) FontWeight.Bold else FontWeight.Normal)
+                                    }
+                                } else Spacer(Modifier.weight(1f))
+                            }
+                        }
                     }
                 }
             }

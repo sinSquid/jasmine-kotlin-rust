@@ -26,22 +26,37 @@ internal object SessionVault {
     private val writers = mutableMapOf<String, Long>()
     private lateinit var prefs: PrivatePreferences
 
+    class ReadFailure : java.io.IOException("Local session could not be restored")
+
     suspend fun load(storage: PrivatePreferences): AccountSession? = initialization.withLock {
         if (!initialized) {
             prefs = storage
-            active = AccountSession.decode(storage.load(AccountSession.key))
+            val restored = withContext(Dispatchers.IO) {
+                try {
+                    storage.readStored(AccountSession.key)?.let { raw ->
+                        AccountSession.decode(raw) ?: throw ReadFailure()
+                    }
+                } catch (error: Exception) {
+                    if (BuildConfig.DEBUG) android.util.Log.w("JasmineSession", "restore_failed=${error.javaClass.simpleName}")
+                    throw ReadFailure()
+                }
+            }
+            synchronized(this) { active = restored }
             initialized = true
         }
         synchronized(this) { active }
     }
 
-    suspend fun replace(value: AccountSession?) = withContext(Dispatchers.IO) {
-        synchronized(this@SessionVault) {
-            prefs.writeEntries(AccountSession.key to value?.encode())
-            verification.value = null
-            active = value
-            revision++
-            writers.clear()
+    suspend fun replace(value: AccountSession?) = initialization.withLock {
+        withContext(Dispatchers.IO) {
+            synchronized(this@SessionVault) {
+                prefs.replaceAccount(value?.encode())
+                verification.value = null
+                active = value
+                initialized = true
+                revision++
+                writers.clear()
+            }
         }
     }
 

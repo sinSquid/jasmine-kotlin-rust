@@ -12,10 +12,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,6 +46,7 @@ import org.json.JSONObject
 internal enum class LoginStatus(val label: String) {
     SignedOut("登录账号"),
     Checking("账号状态"),
+    ReadFailed("登录信息读取失败"),
     OtherRoute("当前线路需要登录"),
     Authenticated("已登录"),
     Expired("登录已失效"),
@@ -110,18 +117,12 @@ internal fun AccountDialog(
         if (canLogin) request("登录失败，请检查账号、密码或网络。") { login(username, password) }
     }
 
-    val title = when {
-        !switching -> "JM 账号"
-        reauthenticate -> "重新登录 JM 账号"
-        session == null -> "登录 JM 账号"
-        else -> "切换账号"
-    }
     JasmineDialog(
-        title = title,
+        title = if (switching) "登录" else "JM 账号",
+        settingsWidth = true,
         onDismissRequest = onClose,
         dismissEnabled = !busy,
         scrollable = true,
-        actions = { dismiss -> TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") } },
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -152,28 +153,11 @@ internal fun AccountDialog(
         }
 
         if (switching) {
-            OutlinedTextField(
-                value = username,
-                onValueChange = { username = it },
-                label = { Text("用户名") },
-                singleLine = true,
-                enabled = !busy,
-                colors = jasmineTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-            )
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it },
-                label = { Text("密码") },
-                singleLine = true,
-                enabled = !busy,
-                colors = jasmineTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submit() }),
-            )
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LoginField("用户名", username, { username = it }, !busy, false, ::submit)
+                LoginField("密码", password, { password = it }, !busy, true, ::submit)
+            }
         }
 
         error?.let {
@@ -188,9 +172,8 @@ internal fun AccountDialog(
         }
 
         if (switching) {
-            Button(onClick = ::submit, enabled = canLogin, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                JasmineActionLabel("登录", busy, "正在登录")
-            }
+            SettingsGlassButton("登录", busy, "正在登录", canLogin,
+                Modifier.align(Alignment.CenterHorizontally).fillMaxWidth(0.80f).padding(top = 4.dp), ::submit)
             if (session != null) {
                 TextButton(
                     enabled = !busy,
@@ -221,4 +204,30 @@ internal fun AccountDialog(
             }
         }
     }
+}
+
+
+@Composable
+private fun LoginField(label: String, value: String, change: (String) -> Unit, enabled: Boolean,
+    secret: Boolean, submit: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var focused by remember { mutableStateOf(false) }
+    val shape = MaterialTheme.shapes.small
+    BasicTextField(value, change, Modifier.fillMaxWidth(0.92f).onFocusChanged { focused = it.isFocused }
+        .semantics { contentDescription = label }, enabled = enabled, singleLine = true,
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+        cursorBrush = SolidColor(colors.primary),
+        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
+            imeAction = if (secret) ImeAction.Done else ImeAction.Next),
+        keyboardActions = KeyboardActions(onDone = { submit() }),
+        decorationBox = { input ->
+            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .background(colors.surfaceContainerLow, shape)
+                .border(1.dp, if (focused) androidx.compose.ui.graphics.lerp(colors.outlineVariant, colors.outline, 0.32f) else colors.outlineVariant, shape)
+                .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) Text(label, color = colors.onSurfaceVariant)
+                input()
+            }
+        })
 }

@@ -36,12 +36,15 @@ internal fun JasmineDialog(
     dismissEnabled: Boolean = true,
     inWindow: Boolean = false,
     toast: JasmineToastState? = null,
+    settingsWidth: Boolean = false,
+    footerTools: (@Composable () -> Unit)? = null,
     actions: (@Composable RowScope.(() -> Unit) -> Unit)? = null,
     content: (@Composable ColumnScope.(() -> Unit) -> Unit)? = null,
 ) {
     JasmineModal(
         onDismissRequest = onDismissRequest,
-        layout = ModalLayout(contentPadding = PaddingValues(20.dp),
+        layout = ModalLayout(width = if (settingsWidth) ModalSize.Fraction(0.85f) else ModalLayout().width,
+            maxWidth = if (settingsWidth) null else ModalLayout().maxWidth, contentPadding = PaddingValues(20.dp),
             viewport = if (inWindow) ModalViewport.Window else ModalViewport.SafeArea),
         inWindow = inWindow,
         dismissEnabled = dismissEnabled,
@@ -50,11 +53,14 @@ internal fun JasmineDialog(
         header = { JasmineDialogTitle(title) },
         overlay = if (toast == null) null else ({ JasmineToastHost(toast, abovePanel = true) }),
         footer = if (actions == null) null else ({ dismiss ->
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
-            ) { actions(dismiss) }
+            Column {
+                footerTools?.invoke()
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) { actions(dismiss) }
+            }
         }),
         content = if (content == null) null else ({ dismiss ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

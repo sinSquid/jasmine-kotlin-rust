@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.foundation.layout.width
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -284,10 +285,50 @@ internal fun NetworkDialog(
         dismissEnabled = !busy,
         scrollable = true,
         toast = toast,
+        settingsWidth = true,
+        footerTools = {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            ) {
+                val previous = directory
+                val actionColors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant)
+                TextButton(
+                    enabled = !busy && measuring == null && previous != null,
+                    colors = actionColors,
+                    onClick = {
+                        if (previous == null) return@TextButton
+                        runOperation("一键选优") { selectBest(previous) }
+                    },
+                ) { JasmineActionLabel("一键选优", operation == "一键选优", "正在测试所有线路") }
+                TextButton(enabled = !busy && previous != null, colors = actionColors, onClick = {
+                    if (previous == null) return@TextButton
+                    runOperation("更新分流") {
+                        val result = refresh(settings)
+                        val next = previous.copy(
+                            api = result.api.ifEmpty { previous.api },
+                            images = result.images.ifEmpty { previous.images },
+                        )
+                        if (next != previous) saveDirectory(next)
+                        directory = next
+                        val summary = listOf("API" to result.api, "图源" to result.images).joinToString(" · ") { (name, hosts) ->
+                            if (hosts.isEmpty()) "${name}更新失败" else "${name}已更新 ${hosts.size} 条"
+                        }
+                        toast.show(summary, if (result.api.isEmpty() || result.images.isEmpty()) ToastTone.Failure else ToastTone.Success)
+                    }
+                }) { JasmineActionLabel("更新分流", operation == "更新分流", "正在更新分流") }
+                TextButton(enabled = !busy, colors = actionColors, onClick = {
+                    runOperation("清理阅读缓存") {
+                        clearCache()
+                        toast.show("已清理阅读缓存", ToastTone.Success)
+                    }
+                }) { JasmineActionLabel("清理阅读缓存", operation == "清理阅读缓存", "正在清理阅读缓存") }
+            }
+        },
         actions = { dismiss ->
             TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") }
-            Button(enabled = !busy, onClick = { runOperation("保存") { onSave(settings) } }) {
-                JasmineActionLabel("保存", operation == "保存", "正在保存网络设置")
+            SettingsGlassButton("保存", operation == "保存", "正在保存网络设置", !busy, Modifier.width(80.dp)) {
+                runOperation("保存") { onSave(settings) }
             }
         },
     ) {
@@ -315,8 +356,7 @@ internal fun NetworkDialog(
                         Text(selected.removePrefix("https://"), color = colors.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    JasmineIcon(JasmineGlyph.Next, Modifier.rotate(if (open) 90f else 0f),
-                        color = colors.onSurfaceVariant)
+                    SettingsExpandArrow(open)
                 }
             }
             val routes = directory
@@ -357,42 +397,6 @@ internal fun NetworkDialog(
                 }
             }
         }
-        FlowRow(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-        ) {
-            val previous = directory
-            val actionColors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant)
-            TextButton(
-                enabled = !busy && measuring == null && previous != null,
-                colors = actionColors,
-                onClick = {
-                    if (previous == null) return@TextButton
-                    runOperation("一键选优") { selectBest(previous) }
-                },
-            ) { JasmineActionLabel("一键选优", operation == "一键选优", "正在测试所有线路") }
-            TextButton(enabled = !busy && previous != null, colors = actionColors, onClick = {
-                if (previous == null) return@TextButton
-                runOperation("更新分流") {
-                    val result = refresh(settings)
-                    val next = previous.copy(
-                        api = result.api.ifEmpty { previous.api },
-                        images = result.images.ifEmpty { previous.images },
-                    )
-                    if (next != previous) saveDirectory(next)
-                    directory = next
-                    val summary = listOf("API" to result.api, "图源" to result.images).joinToString(" · ") { (name, hosts) ->
-                        if (hosts.isEmpty()) "${name}更新失败" else "${name}已更新 ${hosts.size} 条"
-                    }
-                    toast.show(summary, if (result.api.isEmpty() || result.images.isEmpty()) ToastTone.Failure else ToastTone.Success)
-                }
-            }) { JasmineActionLabel("更新分流", operation == "更新分流", "正在更新分流") }
-            TextButton(enabled = !busy, colors = actionColors, onClick = {
-                runOperation("清理阅读缓存") {
-                    clearCache()
-                    toast.show("已清理阅读缓存", ToastTone.Success)
-                }
-            }) { JasmineActionLabel("清理阅读缓存", operation == "清理阅读缓存", "正在清理阅读缓存") }
-        }
+
     }
 }

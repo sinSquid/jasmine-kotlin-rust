@@ -78,6 +78,7 @@ private class ChapterOpening(val targetId: Long, val open: suspend () -> Unit)
 @Composable
 internal fun AlbumScreen(
     album: Album,
+    toast: JasmineToastState,
     gateway: ReaderGateway,
     enabled: Boolean,
     account: AccountSession?,
@@ -247,7 +248,7 @@ internal fun AlbumScreen(
     }
     if (comments) {
         Discussion(
-            gateway, album.id, account,
+            gateway, album.id, account, toast,
             page = commentPage, pageSize = commentPageSize, totalPages = commentPageCount,
             onPage = { commentPage = it },
             onPageInfo = { size, total -> commentPageSize = size; commentPageCount = total },

@@ -208,6 +208,37 @@ internal fun jasmineTextFieldColors() = MaterialTheme.colorScheme.let { colors -
 }
 
 @Composable
+internal fun SettingsGlassButton(label: String, busy: Boolean, waiting: String, enabled: Boolean,
+    modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val shape = RoundedCornerShape(10.dp)
+    val muted = !enabled && !busy
+    val start = if (muted) Color(0xFFDADCE3) else Color(0xFFF0EDFF)
+    val end = if (muted) Color(0xFFD9DEDD) else Color(0xFFDDF3ED)
+    Box(modifier.heightIn(min = 48.dp).clickable(interactionSource = interaction, indication = null,
+        enabled = enabled && !busy, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 40.dp)
+            .background(Brush.horizontalGradient(listOf(start, end).map {
+                lerp(it, Color(0xFF64748B), if (pressed) 0.16f else 0f).copy(alpha = 0.65f)
+            }), shape).border(1.dp, Color(0xFFB9C9D5).copy(alpha = 0.60f), shape)
+            .padding(horizontal = 8.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
+            CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Color(0xFF293957)) {
+                JasmineActionLabel(label, busy, waiting)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SettingsExpandArrow(open: Boolean) {
+    val angle by androidx.compose.animation.core.animateFloatAsState(if (open) -90f else 90f,
+        animationSpec = tween(150), label = "Settings expansion")
+    JasmineIcon(JasmineGlyph.Next, Modifier.size(16.dp).graphicsLayer { rotationZ = angle },
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
 internal fun JasmineGlass(
     modifier: Modifier = Modifier,
     shape: Shape,

@@ -1,12 +1,13 @@
 package app.jasmine.nativeclient
 
-import android.content.Intent
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -17,7 +18,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -36,11 +36,10 @@ internal data class DisplaySettings(
     val theme: AppTheme = AppTheme.Auto,
     val layout: ReaderLayout = ReaderLayout.Scroll,
     val direction: ReaderDirection = ReaderDirection.Vertical,
-    val volumeKeys: Boolean = false,
     val startupImage: String? = null,
 ) {
     fun encode(): String = JSONObject().put("theme", theme.name).put("layout", layout.name)
-        .put("direction", direction.name).put("volume", volumeKeys).put("startup", startupImage).toString()
+        .put("direction", direction.name).put("startup", startupImage).toString()
 
     companion object {
         const val key = "display"
@@ -50,7 +49,7 @@ internal data class DisplaySettings(
                 AppTheme.entries.firstOrNull { it.name == json.optString("theme") } ?: AppTheme.Auto,
                 ReaderLayout.entries.firstOrNull { it.name == json.optString("layout") } ?: ReaderLayout.Scroll,
                 ReaderDirection.entries.firstOrNull { it.name == json.optString("direction") } ?: ReaderDirection.Vertical,
-                json.optBoolean("volume"), json.optString("startup").takeIf { it.isNotBlank() },
+                json.optString("startup").takeIf { it.isNotBlank() },
             )
         }.getOrDefault(DisplaySettings())
     }
@@ -61,51 +60,54 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, inReader: Boolean, cl
     save: suspend (DisplaySettings) -> Unit,
 ) {
     var option by remember { mutableStateOf(saved) }
-    var failed by remember { mutableStateOf(false) }
+    val toast = remember { JasmineToastState() }
     var busy by remember { mutableStateOf(false) }
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            val granted = runCatching {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }.isSuccess
-            if (granted) option = option.copy(startupImage = uri.toString()) else failed = true
-        }
-    }
     JasmineDialog(
         title = "应用与阅读设置",
         onDismissRequest = close,
         inWindow = inReader,
+        settingsWidth = true,
+        toast = toast,
         dismissEnabled = !busy,
         scrollable = true,
         actions = { dismiss ->
             TextButton(enabled = !busy, onClick = dismiss) { Text("关闭") }
-            Button(enabled = !busy, onClick = {
+            SettingsGlassButton("保存", busy, "正在保存阅读设置", !busy, Modifier.width(80.dp), onClick = {
                 busy = true
                 scope.launch {
                     try { save(option) }
                     catch (canceled: CancellationException) { throw canceled }
-                    catch (_: Exception) { failed = true }
+                    catch (_: Exception) { toast.show("设置保存失败，请重试", ToastTone.Failure) }
                     finally { busy = false }
                 }
-            }) { JasmineActionLabel("保存", busy, "正在保存阅读设置") }
+            })
         },
     ) {
-        Text("主题")
-        JasmineSelect(AppTheme.entries.map { it to it.label }, option.theme) { option = option.copy(theme = it) }
-        Text("阅读模式")
-        JasmineSelect(ReaderLayout.entries.map { it to it.label }, option.layout) { option = option.copy(layout = it) }
-        Text("阅读方向")
-        JasmineSelect(ReaderDirection.entries.map { it to it.label }, option.direction) { option = option.copy(direction = it) }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("音量键翻页", Modifier.weight(1f))
-            Switch(option.volumeKeys, onCheckedChange = { option = option.copy(volumeKeys = it) })
+        PreferenceSelect("主题", AppTheme.entries.map { it to it.label }, option.theme, !busy) { option = option.copy(theme = it) }
+        PreferenceSelect("阅读模式", ReaderLayout.entries.map { it to it.label }, option.layout, !busy) { option = option.copy(layout = it) }
+        PreferenceSelect("阅读方向", ReaderDirection.entries.map { it to it.label }, option.direction, !busy) { option = option.copy(direction = it) }
+        if (option.startupImage != null) {
+            TextButton(enabled = !busy, onClick = { option = option.copy(startupImage = null) }) { Text("移除启动图") }
         }
-        Row {
-            TextButton(enabled = !busy, onClick = { imagePicker.launch(arrayOf("image/*")) }) { Text("选择启动图") }
-            if (option.startupImage != null) TextButton(enabled = !busy, onClick = { option = option.copy(startupImage = null) }) { Text("移除启动图") }
-        }
-        if (failed) Text("设置保存失败，请重试。", color = MaterialTheme.colorScheme.error)
     }
+}
+
+
+@Composable
+private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, value: T, enabled: Boolean, choose: (T) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    JasmineSelect(options, value, enabled = enabled, expanded = open, onExpandedChange = { open = it },
+        anchor = { current, canOpen, toggle ->
+            val colors = MaterialTheme.colorScheme
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .background(if (open) colors.surfaceContainerHigh else colors.surfaceContainerLow, MaterialTheme.shapes.small)
+                .clickable(enabled = canOpen, onClick = toggle)
+                .semantics { stateDescription = if (open) "已展开" else "已收起" }.padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, Modifier.weight(1f))
+                Text(current, style = MaterialTheme.typography.bodyMedium)
+                SettingsExpandArrow(open)
+            }
+        }, onSelect = choose)
 }

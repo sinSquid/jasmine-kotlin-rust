@@ -2,6 +2,13 @@ package app.jasmine.nativeclient
 
 import android.text.Html
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -50,7 +57,7 @@ private const val websiteVerificationMessage = "网页线路要求浏览器验�
 
 @Composable
 internal fun Discussion(
-    gateway: ReaderGateway, album: Long, account: AccountSession?,
+    gateway: ReaderGateway, album: Long, account: AccountSession?, toast: JasmineToastState,
     page: Int, pageSize: Int, totalPages: Int, onPage: (Int) -> Unit,
     onPageInfo: (Int, Int) -> Unit, onPostingChanged: (Boolean) -> Unit,
     tabsIndex: Int, overview: LazyListScope.() -> Unit,
@@ -68,7 +75,6 @@ internal fun Discussion(
     var webSession by remember { mutableStateOf<JSONObject?>(null) }
     var login by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
-    var postStatus by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     fun sendComment() {
         val session = webSession
@@ -76,7 +82,6 @@ internal fun Discussion(
         if (sending) return
         sending = true
         onPostingChanged(true)
-        postStatus = ""
         scope.launch {
             try {
                 gateway.publishComment(website.trim(), session, album, draft, reply?.id, reply?.username.orEmpty())
@@ -85,10 +90,10 @@ internal fun Discussion(
                 rows = emptyList()
                 onPage(1)
                 attempt++
-                postStatus = "已提交评论"
+                toast.show("已提交评论", ToastTone.Success)
             } catch (canceled: CancellationException) { throw canceled }
-            catch (_: WebsiteVerificationRequired) { postStatus = websiteVerificationMessage; webSession = null }
-            catch (_: Exception) { postStatus = "提交失败，请检查网页线路或重新登录。"; webSession = null }
+            catch (_: WebsiteVerificationRequired) { toast.show(websiteVerificationMessage, ToastTone.Failure); webSession = null }
+            catch (_: Exception) { toast.show("提交失败，请检查网页线路或重新登录。", ToastTone.Failure); webSession = null }
             finally {
                 sending = false
                 onPostingChanged(false)
@@ -142,7 +147,7 @@ internal fun Discussion(
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = footerHeight + 14.dp, top = 8.dp),
+            contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, bottom = footerHeight + 14.dp, top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             overview()
@@ -157,18 +162,27 @@ internal fun Discussion(
                         }
                     }
                 }
-                if (postStatus.isNotEmpty()) Text(postStatus)
             }
             when {
                 loading -> item { DiscussionSkeleton() }
-                failed -> item { TextButton(onClick = { attempt++ }) { Text("评论加载失败，重试") } }
-                threads.isEmpty() -> item { Text("暂无评论") }
+                failed -> item {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        JasmineRetryIcon("评论列表加载失败，点击重试") { attempt++ }
+                    }
+                }
+                threads.isEmpty() -> item { Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
+                    Text("暂无评论", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } }
                 else -> {
                     items(threads) { thread ->
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         var expanded by remember(thread) { mutableStateOf(false) }
                         for (comment in if (expanded) thread else thread.take(1)) {
                             var visible by remember(comment) { mutableStateOf(!comment.spoiler) }
-                            Column(Modifier.padding(start = (comment.depth * 12).dp, top = 8.dp, bottom = 8.dp)) {
+                            Column(Modifier.padding(start = (comment.depth.coerceAtMost(2) * 12).dp, top = 8.dp, bottom = 8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     val avatar by produceState<Bitmap?>(null, gateway, comment.avatar) {
                                         if (comment.avatar.isNotBlank()) {
@@ -177,10 +191,17 @@ internal fun Discussion(
                                             catch (_: Exception) { null }
                                         }
                                     }
-                                    avatar?.let { Image(it.asImageBitmap(), contentDescription = null, modifier = Modifier.size(32.dp)) }
-                                    if (comment.user.isNotBlank()) Text(comment.user, style = MaterialTheme.typography.labelLarge)
+                                    Box(Modifier.size(32.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant),
+                                        contentAlignment = Alignment.Center) {
+                                        if (avatar != null) Image(requireNotNull(avatar).asImageBitmap(), null,
+                                            Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                        else JasmineIcon(JasmineGlyph.Account, Modifier.size(16.dp),
+                                            MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    if (comment.user.isNotBlank()) Text(comment.user, style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                if (visible) Text(comment.text) else TextButton(onClick = { visible = true }) { Text("显示剧透") }
+                                if (visible) Text(comment.text, modifier = Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium) else TextButton(onClick = { visible = true }) { Text("显示剧透") }
                                 if (account != null && comment.id != null) {
                                     TextButton(enabled = !sending, onClick = {
                                         reply = comment
@@ -210,16 +231,16 @@ internal fun Discussion(
                     val valid = runCatching {
                         URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null }
                     }.getOrDefault(false)
-                    if (!valid) { postStatus = "请输入 HTTPS 网页线路"; return@Button }
+                    if (!valid) { toast.show("请输入 HTTPS 网页线路", ToastTone.Failure); return@Button }
                     sending = true
                     scope.launch {
                         try {
                             webSession = gateway.discussionLogin(website.trim(), username, password)
                             login = false
-                            postStatus = "网页端已登录，可以提交评论。"
+                            toast.show("网页端已登录，可以提交评论。", ToastTone.Success)
                         } catch (canceled: CancellationException) { throw canceled }
-                        catch (_: WebsiteVerificationRequired) { postStatus = websiteVerificationMessage }
-                        catch (_: Exception) { postStatus = "网页登录失败，请检查线路或账号。" }
+                        catch (_: WebsiteVerificationRequired) { toast.show(websiteVerificationMessage, ToastTone.Failure) }
+                        catch (_: Exception) { toast.show("网页登录失败，请检查线路或账号。", ToastTone.Failure) }
                         finally { sending = false; password = "" }
                     }
                 }) { JasmineActionLabel("登录网页端", sending, "正在登录网页端") }
@@ -231,7 +252,6 @@ internal fun Discussion(
                 singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-            if (postStatus.isNotEmpty()) Text(postStatus)
         }
     }
 }

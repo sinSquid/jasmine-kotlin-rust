@@ -361,7 +361,8 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                     try {
                         val preferences = PrivatePreferences(applicationContext)
                         val settings = NetworkSettings.decode(preferences.load(NetworkSettings.key))
-                        val session = SessionVault.load(preferences).takeIf { account != 0L }
+                        val session = if (account == 0L) null else try { SessionVault.load(preferences) }
+                        catch (_: SessionVault.ReadFailure) { return@withLock Result.retry() }
                         if ((session?.uid ?: 0L) != account ||
                             (session != null && session.payload.optString("origin").trimEnd('/') !=
                                 (inputData.getString("fixtureApi") ?: settings.origin(NetworkRoute.Api)).trimEnd('/')) ||

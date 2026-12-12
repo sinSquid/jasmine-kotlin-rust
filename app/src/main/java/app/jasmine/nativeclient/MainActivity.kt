@@ -7,7 +7,6 @@ import android.database.sqlite.SQLiteException
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -145,27 +144,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.collectLatest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 
 class MainActivity : ComponentActivity() {
-    private val volume = MutableSharedFlow<Int>(extraBufferCapacity = 2)
-    private var volumeReads = false
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (volumeReads && (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                volume.tryEmit(if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) 1 else -1)
-            }
-            return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -186,7 +170,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             var settings by remember { mutableStateOf<NetworkSettings?>(null) }
             var account by remember { mutableStateOf<AccountSession?>(null) }
-            var loginStatus by remember { mutableStateOf(LoginStatus.SignedOut) }
+            var loginStatus by remember { mutableStateOf(LoginStatus.Checking) }
+            var restoreAttempt by remember { mutableIntStateOf(0) }
             var showNetwork by remember { mutableStateOf(false) }
             var showAccount by remember { mutableStateOf(false) }
             var reauthenticateFavorites by remember { mutableStateOf(false) }
@@ -227,7 +212,17 @@ class MainActivity : ComponentActivity() {
                 splash = display.startupImage?.let { loadStartupImage(it) }
                 if (splash != null) delay(220)
                 val network = NetworkSettings.decode(preferences.load(NetworkSettings.key))
-                val cachedAccount = SessionVault.load(preferences)
+                settings = network
+            }
+
+            LaunchedEffect(settings?.origin(NetworkRoute.Api), restoreAttempt) {
+                val network = settings ?: return@LaunchedEffect
+                loginStatus = LoginStatus.Checking
+                val cachedAccount = try { SessionVault.load(preferences) } catch (_: SessionVault.ReadFailure) {
+                    account = null
+                    loginStatus = LoginStatus.ReadFailed
+                    return@LaunchedEffect
+                }
                 val matchesRoute = cachedAccount?.payload?.optString("origin")?.trimEnd('/') ==
                     (fixtureApi ?: network.origin(NetworkRoute.Api)).trimEnd('/')
                 account = cachedAccount.takeIf { matchesRoute }
@@ -236,7 +231,6 @@ class MainActivity : ComponentActivity() {
                     !matchesRoute -> LoginStatus.OtherRoute
                     else -> LoginStatus.Checking
                 }
-                settings = network
                 if (matchesRoute) validateLogin(gateway(network, cachedAccount), cachedAccount)
             }
             val dark = when (display.theme) {
@@ -273,7 +267,7 @@ class MainActivity : ComponentActivity() {
                         val downloads = remember(saved) { OfflineDownloads(this, offlineStore, saved, fixtureApi, fixtureImages) }
                         key(reader) {
                             DisposableEffect(reader) { onDispose { reader.releaseCovers() } }
-                            ReaderScreen(reader, progress, offlineStore, downloads, display, volume,
+                            ReaderScreen(reader, progress, offlineStore, downloads, display,
                                 preload = preload, savePreload = { update ->
                                     preloadWriteLock.withLock {
                                         val next = update(preload)
@@ -282,12 +276,14 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 downloadLimit = downloadLimit, onDownloadLimitChanged = { downloadLimit = it },
-                                setVolumeReads = { volumeReads = it }, onReadingChanged = { readerVisible = it },
+                                onReadingChanged = { readerVisible = it },
                                 account = currentAccount, loginStatus = loginStatus,
                                 preferences = preferences, lifecycle = lifecycle,
                                 onNetworkSettings = { showNetwork = true },
                                 onAccount = {
-                                    if (loginStatus == LoginStatus.Unverified && currentAccount != null) {
+                                    if (loginStatus == LoginStatus.ReadFailed) {
+                                        restoreAttempt++
+                                    } else if (loginStatus == LoginStatus.Unverified && currentAccount != null) {
                                         loginStatus = LoginStatus.Checking
                                         accountScope.launch { validateLogin(reader, currentAccount) }
                                     } else {
@@ -300,6 +296,7 @@ class MainActivity : ComponentActivity() {
                                         loginStatus = LoginStatus.Authenticated
                                     }
                                 },
+                                onLocalRelogin = { reauthenticateFavorites = false; showAccount = true },
                                 onReauthenticateFavorites = { reauthenticateFavorites = true; showAccount = true },
                                 reopenFavorites = reopenFavorites,
                                 onFavoritesReopened = { reopenFavorites = false },
@@ -320,19 +317,10 @@ class MainActivity : ComponentActivity() {
                             clearCache = readerCache::clear,
                         ) {
                             val changedApi = saved.origin(NetworkRoute.Api) != it.origin(NetworkRoute.Api)
+                            preferences.save(NetworkSettings.key, it.encode())
                             if (changedApi) {
-                                preferences.save(NetworkSettings.key, it.encode())
-                                val stored = SessionVault.load(preferences)
-                                account = stored?.takeIf { s -> s.payload.optString("origin").trimEnd('/') ==
-                                    (fixtureApi ?: it.origin(NetworkRoute.Api)).trimEnd('/') }
-                                loginStatus = when {
-                                    account != null -> LoginStatus.Checking
-                                    stored != null -> LoginStatus.OtherRoute
-                                    else -> LoginStatus.SignedOut
-                                }
-                                account?.let { current -> accountScope.launch { validateLogin(gateway(it, current), current) } }
-                            } else {
-                                preferences.save(NetworkSettings.key, it.encode())
+                                account = null
+                                loginStatus = LoginStatus.Checking
                             }
                             settings = it
                             showNetwork = false
@@ -391,14 +379,14 @@ private class ReadingEntry(val source: ReadingSource, val page: Int, val openedA
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offlineStore: OfflineStore, downloads: OfflineDownloads,
-    display: DisplaySettings, volume: SharedFlow<Int>, setVolumeReads: (Boolean) -> Unit,
+    display: DisplaySettings,
     preload: ReaderPreload, savePreload: suspend ((ReaderPreload) -> ReaderPreload) -> Unit,
     downloadLimit: Int, onDownloadLimitChanged: (Int) -> Unit,
     onReadingChanged: (Boolean) -> Unit, account: AccountSession?, loginStatus: LoginStatus,
     preferences: PrivatePreferences,
     lifecycle: Lifecycle, onNetworkSettings: () -> Unit,
     onAccount: () -> Unit, onSessionValidated: () -> Unit,
-    onReauthenticateFavorites: () -> Unit, reopenFavorites: Boolean,
+    onLocalRelogin: () -> Unit, onReauthenticateFavorites: () -> Unit, reopenFavorites: Boolean,
     onFavoritesReopened: () -> Unit, onDisplaySettings: () -> Unit) {
     var album by remember { mutableStateOf<Album?>(null) }
     var readerEntry by remember { mutableStateOf<ReadingEntry?>(null) }
@@ -428,11 +416,6 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     val historyUiState = rememberSaveableStateHolder()
     val historySnapshot = remember(account?.uid) { mutableStateOf<HistorySnapshot?>(null) }
     val offlineShelfUiState = rememberSaveableStateHolder()
-    val handleVolume = transition == ReaderTransition.Reading && display.volumeKeys
-    DisposableEffect(handleVolume) {
-        setVolumeReads(handleVolume)
-        onDispose { setVolumeReads(false) }
-    }
     val scope = rememberCoroutineScope()
     val toast = remember { JasmineToastState() }
     val savingSettings = remember { mutableStateMapOf<NumberSetting, Boolean>() }
@@ -858,7 +841,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         val saved = albumPosition?.takeIf { position ->
                             position.albumId == selectedAlbum.id && selectedAlbum.chapters.any { it.id == position.chapterId }
                         }
-                        AlbumScreen(selectedAlbum, gateway, enabled = !busy, account = account,
+                        AlbumScreen(selectedAlbum, gateway = gateway, toast = toast, enabled = !busy, account = account,
                         onResume = saved?.let { position -> { openReadingPosition(position, selectedAlbum) } },
                         onPostingChanged = { postingComment = it },
                         onChapter = { openChapter(selectedAlbum, it) }, onDownload = { chapters ->
@@ -887,8 +870,11 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     }
                                     SettingsRow(title, detail, JasmineGlyph.Account, !busy && loginStatus != LoginStatus.Checking,
                                         waiting = "正在验证登录".takeIf { loginStatus == LoginStatus.Checking },
-                                        trailing = if (loginStatus == LoginStatus.Unverified) JasmineGlyph.Refresh else JasmineGlyph.Next,
+                                        trailing = if (loginStatus == LoginStatus.Unverified || loginStatus == LoginStatus.ReadFailed) JasmineGlyph.Refresh else JasmineGlyph.Next,
                                         onClick = onAccount)
+                                    if (loginStatus == LoginStatus.ReadFailed) {
+                                        TextButton(onClick = onLocalRelogin) { Text("重新登录") }
+                                    }
                                     HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
                                     DailyCheckInCard(checkIn)
                                 }
@@ -982,7 +968,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 }
                             }
                             val chapters = remember(siblings) { siblings.map { ChapterLink(it.key.chapter, it.chapterTitle) } }
-                            ChapterPages(local, local.title, local.files.size, entry.openedAt, entry.page, display, volume,
+                            ChapterPages(local, local.title, local.files.size, entry.openedAt, entry.page, display,
                                 onBack = ::back, onSettings = onDisplaySettings, interactive = interactive,
                                 firstImage = entry.firstImage, onFirstFrame = onFirstFrame,
                                 chapters = chapters, currentChapterId = download.key.chapter, canSwitch = interactive,
@@ -1000,7 +986,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                         }
                         is ReadingSource.Online -> {
                             val (work, currentChapterId, chapter) = source
-                            ChapterPages(chapter, chapter.title, chapter.pageCount, entry.openedAt, entry.page, display, volume,
+                            ChapterPages(chapter, chapter.title, chapter.pageCount, entry.openedAt, entry.page, display,
                                 onBack = ::back, onSettings = onDisplaySettings, interactive = interactive,
                                 firstImage = entry.firstImage, onFirstFrame = onFirstFrame,
                                 chapters = work.chapters, currentChapterId = currentChapterId, canSwitch = interactive,
@@ -1045,7 +1031,7 @@ private const val readerTransitionMillis = 140
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: Long, startPage: Int,
-    display: DisplaySettings, volume: SharedFlow<Int>, onBack: () -> Unit, onSettings: () -> Unit,
+    display: DisplaySettings, onBack: () -> Unit, onSettings: () -> Unit,
     interactive: Boolean, firstImage: ReaderPage?, onFirstFrame: () -> Unit,
     chapters: List<ChapterLink>, currentChapterId: Long, canSwitch: Boolean, onChapter: suspend (ChapterLink, Int) -> Unit,
     pagesCache: ChapterPageCache, pageSize: ((Int) -> IntSize?)? = null,
@@ -1199,13 +1185,6 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
                             reportPosition(if (visiblePage / batch == group) visiblePage else group * batch)
                         }
                     }
-                    LaunchedEffect(source, pages, volume) {
-                        volume.collect { delta ->
-                            if (showChapters) return@collect
-                            zoom = null
-                            pages.scrollToPage((pages.currentPage + delta).coerceIn(0, groupCount - 1))
-                        }
-                    }
                     val group: @Composable (Int) -> Unit = { index ->
                         Row(Modifier.fillMaxSize()) {
                             val groupPages = (index * batch until minOf((index + 1) * batch, pageCount)).toList()
@@ -1237,13 +1216,6 @@ private fun ChapterPages(source: Any, title: String, pageCount: Int, openedAt: L
                     LaunchedEffect(position, interactive) {
                         snapshotFlow { position.firstVisibleItemIndex.coerceAtMost(pageCount - 1) }.collect {
                             reportPosition(it)
-                        }
-                    }
-                    LaunchedEffect(source, position, volume) {
-                        volume.collect { delta ->
-                            if (showChapters) return@collect
-                            zoom = null
-                            position.scrollToItem((position.firstVisibleItemIndex + delta).coerceIn(0, pageCount - 1))
                         }
                     }
                     if (vertical) {
