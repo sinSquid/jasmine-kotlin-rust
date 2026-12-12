@@ -139,7 +139,7 @@ internal fun FavoriteFolderManager(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { submit() }))
                     if (busy) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                        JasmineLoadingLine("正在保存收藏夹", 24.dp)
+                        JasmineLoadingDots("正在保存收藏夹", 24.dp)
                     } else ShelfIconButton(JasmineGlyph.Check, "保存收藏夹", name.isNotBlank(), onClick = submit)
                     ShelfIconButton(JasmineGlyph.Close, "取消新建收藏夹", !busy) {
                         keyboard?.hide()

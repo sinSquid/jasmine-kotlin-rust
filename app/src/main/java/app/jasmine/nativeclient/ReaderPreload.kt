@@ -19,7 +19,7 @@ internal fun SettingsNumberSelect(label: String, options: List<Int>, selected: I
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        if (saving) JasmineLoadingLine("正在保存$label")
+        if (saving) JasmineLoadingDots("正在保存$label")
         JasmineSelect(options.map { it to if (it == 0) "关闭" else "$it $unit" },
             selected, plain = true, enabled = enabled && !saving, spacing = JasmineSelectSpacing.Compact) {
             if (it != selected) onSelect(it)

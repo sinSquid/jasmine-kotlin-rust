@@ -250,7 +250,6 @@ internal fun NetworkDialog(
     refresh: suspend (NetworkSettings) -> RouteRefresh,
     optimizer: RouteOptimizer,
     recommendation: String?,
-    clearCache: suspend () -> Unit,
     onSave: suspend (NetworkSettings) -> Unit,
 ) {
     var settings by remember { mutableStateOf(saved) }
@@ -349,12 +348,7 @@ internal fun NetworkDialog(
                         toast.show(summary, if (result.api.isEmpty() || result.images.isEmpty()) ToastTone.Failure else ToastTone.Success)
                     }
                 }) { JasmineActionLabel("更新分流", operation == "更新分流", "正在更新分流") }
-                TextButton(enabled = !busy, colors = actionColors, onClick = {
-                    runOperation("清理阅读缓存") {
-                        clearCache()
-                        toast.show("已清理阅读缓存", ToastTone.Success)
-                    }
-                }) { JasmineActionLabel("清理阅读缓存", operation == "清理阅读缓存", "正在清理阅读缓存") }
+
             }
         },
         actions = { dismiss ->

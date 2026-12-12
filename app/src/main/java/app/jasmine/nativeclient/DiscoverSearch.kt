@@ -237,7 +237,7 @@ private fun DiscoverSearchContent(
 ) {
     var input by remember(current) { mutableStateOf(current?.query.orEmpty()) }
     var field by remember(current) { mutableStateOf(current?.field ?: 0) }
-    var order by remember(current) { mutableStateOf(current?.order ?: "mr") }
+    var order by remember(current) { mutableStateOf(current?.order ?: "") }
     var history by remember(account) { mutableStateOf(emptyList<SearchEntry>()) }
     var confirmClear by remember(account) { mutableStateOf(false) }
     var clearing by remember(account) { mutableStateOf(false) }
@@ -371,7 +371,7 @@ private fun SearchBlocks(
             if (failed || loading) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     if (failed) JasmineRetryButton("板块", onRetry = onRetry)
-                    else JasmineLoadingLine("正在刷新分类")
+                    else JasmineLoadingDots("正在刷新分类")
                 }
             }
         }

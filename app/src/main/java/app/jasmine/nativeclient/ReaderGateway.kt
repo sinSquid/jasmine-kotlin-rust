@@ -1,5 +1,10 @@
 package app.jasmine.nativeclient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
+import kotlin.random.Random
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -25,7 +30,8 @@ import kotlin.concurrent.write
 
 internal data class ChapterLink(val id: Long, val title: String)
 internal data class Album(val id: Long, val title: String, val chapters: List<ChapterLink>, val favorite: Boolean?,
-    val authors: List<String>, val description: String, val tags: List<String>)
+    val authors: List<String>, val description: String, val tags: List<String>, val published: Long? = null, val updated: Long? = null,
+    val related: List<CatalogItem> = emptyList())
 internal data class Chapter(val title: String, val pageCount: Int, val payload: JSONObject)
 internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap)
 internal data class PageLocation(val file: File, val width: Int, val height: Int) {
@@ -41,7 +47,7 @@ internal class FavoriteLoginRequired : IOException()
 internal class ApiFailure(val kind: String, val code: Long?, val retryAfter: String? = null, val stage: String? = null) : IOException() {
     val loginRejected: Boolean get() = kind == "authentication" || code == 401L
     val rateLimited: Boolean get() = code == 429L && (kind == "http" || kind == "service")
-    val retryable: Boolean get() = kind == "timeout" || kind == "connection" || (kind == "http" && (code == 500L || code != null && code in 502L..504L))
+    val retryable: Boolean get() = kind == "timeout" || kind == "connection" || kind == "network" || (kind == "http" && (code == 500L || code != null && code in 502L..504L))
     val userMessage: String get() = when {
         rateLimited -> "请求过于频繁，请稍后再试"
         kind == "timeout" -> "列表请求超时"
@@ -50,6 +56,12 @@ internal class ApiFailure(val kind: String, val code: Long?, val retryAfter: Str
         else -> "列表加载失败"
     }
 }
+internal fun normalizedTimestamp(value: Any?): Long? {
+    val number = value?.toString()?.toLongOrNull()?.takeIf { it > 0 } ?: return null
+    val millis = if (number < 100_000_000_000L) number * 1000 else number
+    return millis.takeIf { it <= 253402300799999L }
+}
+
 internal val detailCoverSize = IntSize(600, 800)
 internal class CoverSnapshot(val owner: Any, val images: MutableMap<Long, Bitmap>)
 
@@ -57,9 +69,29 @@ internal class ReaderCache(private val directory: File) {
     private data class CoverKey(val account: Long?, val id: Long, val size: IntSize)
 
     private val access = ReentrantReadWriteLock(true)
-    private val bitmaps = object : LruCache<Any, Bitmap>((if (BuildConfig.DEBUG) 256 else 32) * 1024 * 1024) {
-        override fun sizeOf(key: Any, value: Bitmap): Int = value.allocationByteCount
+    private class BitmapStore(private val limit: Int) {
+        private val values = LinkedHashMap<Any, Bitmap>(16, 0.75f, true)
+        private val preferred = mutableMapOf<Any, Set<Any>>()
+        private var bytes = 0L
+
+        @Synchronized fun get(key: Any): Bitmap? = values[key]
+        @Synchronized fun put(key: Any, bitmap: Bitmap) {
+            bytes -= values.remove(key)?.allocationByteCount ?: 0
+            values[key] = bitmap
+            bytes += bitmap.allocationByteCount
+            while (bytes > limit && values.isNotEmpty()) {
+                val protectedKeys = preferred.values.flatten().toSet()
+                val victim = values.keys.firstOrNull { it !in protectedKeys } ?: values.keys.first()
+                bytes -= values.remove(victim)!!.allocationByteCount
+            }
+        }
+        @Synchronized fun remove(key: Any) { bytes -= values.remove(key)?.allocationByteCount ?: 0 }
+        @Synchronized fun keep(owner: Any, keys: Set<Any>) {
+            if (keys.isEmpty()) preferred.remove(owner) else preferred[owner] = keys
+        }
+        @Synchronized fun evictAll() { values.clear(); bytes = 0 }
     }
+    private val bitmaps = BitmapStore((if (BuildConfig.DEBUG) 256 else 32) * 1024 * 1024)
     val coverSnapshots = LruCache<Any, CoverSnapshot>(1)
 
     fun <T> read(account: Long?, action: (File) -> T): T = access.read {
@@ -76,14 +108,33 @@ internal class ReaderCache(private val directory: File) {
     fun cachedPage(key: Any): Bitmap? = bitmaps.get(key)
     fun putPage(key: Any, bitmap: Bitmap) { bitmaps.put(key, bitmap) }
     fun removePage(key: Any) { bitmaps.remove(key) }
+    fun keepPages(owner: Any, keys: Set<Any>) { bitmaps.keep(owner, keys) }
 
-    suspend fun clear() = withContext(Dispatchers.IO) {
+    private val protected = java.util.IdentityHashMap<Any, File>()
+    fun protect(owner: Any, path: File) = access.write { protected[owner] = path.canonicalFile; Unit }
+    fun unprotect(owner: Any) = access.write { protected.remove(owner); Unit }
+    suspend fun hasActiveChapter(): Boolean = withContext(Dispatchers.IO) { access.read { protected.isNotEmpty() } }
+    data class Cleanup(val bytes: Long, val failed: Int, val skipped: Boolean)
+    private fun isProtected(file: File) = protected.values.any { file.canonicalFile.toPath().startsWith(it.toPath()) }
+    suspend fun reclaimableBytes(): Long = withContext(Dispatchers.IO) {
+        access.read { directory.walkTopDown().filter { it.isFile && !isProtected(it) }.sumOf { it.length() } }
+    }
+    suspend fun cleanup(): Cleanup = withContext(Dispatchers.IO) {
         access.write {
             bitmaps.evictAll()
             coverSnapshots.evictAll()
-            check(directory.deleteRecursively())
+            var bytes = 0L
+            var failed = 0
+            var skipped = false
+            for (file in directory.walkTopDown().filter { it.isFile }) {
+                if (isProtected(file)) { skipped = true; continue }
+                val length = file.length()
+                if (file.delete()) bytes += length else failed++
+            }
+            Cleanup(bytes, failed, skipped)
         }
     }
+
 }
 
 internal class ReaderGateway(
@@ -94,6 +145,8 @@ internal class ReaderGateway(
     private val session: AccountSession? = null,
     private val preferences: PrivatePreferences? = null,
 ) {
+    private val pendingReads = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+
     fun updateImages(origin: String?) { images = origin }
 
     private val apiOrigin = api ?: NetworkRoute.Api.defaultOrigin
@@ -122,7 +175,7 @@ internal class ReaderGateway(
     }
 
     suspend fun weekly(): JSONObject = withContext(background) {
-        invoke(JSONObject().put("method", "weekly_options"))
+        readRequest(JSONObject().put("method", "weekly_options"))
     }
 
     private val directoryKey get() = "catalog_directory:$apiOrigin"
@@ -162,7 +215,7 @@ internal class ReaderGateway(
     }
 
     suspend fun comments(album: Long, page: Int): JSONObject = withContext(background) {
-        invoke(JSONObject().put("method", "comments").put("album", album).put("page", page))
+        readRequest(JSONObject().put("method", "comments").put("album", album).put("page", page))
     }
 
     suspend fun discussionLogin(website: String, username: String, password: String): JSONObject = withContext(background) {
@@ -177,7 +230,7 @@ internal class ReaderGateway(
     }
 
     suspend fun dailyCheckInStatus(day: Int): Boolean = withContext(background) {
-        invoke(JSONObject().put("method", "daily_check_in_status").put("day", day)).getBoolean("signed")
+        readRequest(JSONObject().put("method", "daily_check_in_status").put("day", day)).getBoolean("signed")
     }
 
     suspend fun checkIn(day: Int): String = withContext(background) {
@@ -224,7 +277,7 @@ internal class ReaderGateway(
         return CatalogPage(
             List(items.length()) { index ->
                 val item = items.getJSONObject(index)
-                CatalogItem(item.getLong("id"), item.getString("title"), item.getString("author"))
+                CatalogItem(item.getLong("id"), item.getString("title"), item.getString("author"), normalizedTimestamp(item.opt("updated")))
             },
             if (data.isNull("total")) null else data.getLong("total"),
             List(folders.length()) { index ->
@@ -247,6 +300,12 @@ internal class ReaderGateway(
             data.getJSONArray("authors").let { List(it.length()) { index -> it.getString(index) } },
             if (data.isNull("description")) "" else data.getString("description"),
             data.getJSONArray("tags").let { List(it.length()) { index -> it.getString(index) } },
+            normalizedTimestamp(data.opt("published")), normalizedTimestamp(data.opt("updated")),
+            data.optJSONArray("related")?.let { rows -> List(rows.length()) { index ->
+                val item = rows.getJSONObject(index)
+                CatalogItem(item.getLong("id"), item.getString("title"), item.optString("author"),
+                    normalizedTimestamp(item.opt("updated")))
+            }.filter { it.id != id }.distinctBy { it.id } }.orEmpty(),
         )
     }
 
@@ -261,8 +320,10 @@ internal class ReaderGateway(
     }
 
     suspend fun cover(id: Long, size: IntSize): Bitmap? = withContext(artworkIo) {
+        val context = currentCoroutineContext()
+        context.ensureActive()
         cache.loadCover(session?.uid, id, size) { directory ->
-            decodeArtwork(JSONObject().put("method", "cover").put("id", id), directory, size.width, size.height)
+            decodeArtwork(JSONObject().put("method", "cover").put("id", id), directory, size.width, size.height) { context.ensureActive() }
         }
     }
 
@@ -279,19 +340,30 @@ internal class ReaderGateway(
     }
 
     suspend fun avatar(name: String): Bitmap? = withContext(artworkIo) {
+        val context = currentCoroutineContext()
+        context.ensureActive()
         cache.read(session?.uid) { directory ->
-            decodeArtwork(JSONObject().put("method", "avatar").put("name", name), directory, 160, 160)
+            decodeArtwork(JSONObject().put("method", "avatar").put("name", name), directory, 160, 160) { context.ensureActive() }
         }
     }
 
-    private fun decodeArtwork(request: JSONObject, directory: File, maxWidth: Int, maxHeight: Int): Bitmap? {
-        val data = invoke(request.put("cache", directory.absolutePath))
-        return decodeArtwork(data.getString("path"), maxWidth, maxHeight)
+    private fun decodeArtwork(request: JSONObject, directory: File, maxWidth: Int, maxHeight: Int, ensureActive: () -> Unit): Bitmap? {
+        repeat(2) { attempt ->
+            ensureActive()
+            val data = invoke(request.put("cache", directory.absolutePath))
+            val file = File(data.getString("path"))
+            decodeArtwork(file.absolutePath, maxWidth, maxHeight)?.let { return it }
+            check(file.canonicalFile.toPath().startsWith(directory.canonicalFile.toPath()))
+            if (file.exists()) check(file.delete())
+            if (attempt == 1) throw IOException("invalid image")
+        }
+        return null
     }
 
     private fun decodeArtwork(path: String, maxWidth: Int, maxHeight: Int): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, options)
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null
         var sample = 1
         while (options.outWidth / sample > maxWidth || options.outHeight / sample > maxHeight) sample *= 2
         return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
@@ -301,8 +373,15 @@ internal class ReaderGateway(
         "chapter", JSONObject().put("method", "chapter").put("album", album).put("chapter", chapter),
     ) { data -> Chapter(data.getString("title"), data.getJSONArray("pages").length(), data) }
 
-    fun onlinePages(chapter: Chapter) = ChapterPageCache(cache,
-        locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, directory) } },
+    fun onlinePages(chapter: Chapter, refreshIndex: Int? = null): ChapterPageCache {
+        val guard = Any()
+        val root = cache.read(session?.uid) { it }
+        cache.protect(guard, root.resolve(chapter.payload.getLong("album_id").toString() + "/" + chapter.payload.getLong("chapter_id")))
+        val fresh = root.resolve(".refreshes/" + java.util.UUID.randomUUID())
+        if (refreshIndex != null) cache.protect(fresh, fresh)
+        return ChapterPageCache(cache,
+        onRelease = { cache.unprotect(guard); if (refreshIndex != null) cache.unprotect(fresh) },
+        locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, if (index == refreshIndex) fresh else directory) } },
         localPreview = { index ->
             val data = chapter.payload
             val name = data.getJSONArray("pages").getString(index)
@@ -311,7 +390,12 @@ internal class ReaderGateway(
             }
         },
         decode = { location, width -> cache.read(session?.uid) { decodePage(location, width) } },
-    )
+        invalidate = { location -> cache.read(session?.uid) { root ->
+            check(location.file.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()))
+            if (location.file.exists()) check(location.file.delete())
+        } },
+        )
+    }
 
     fun offlinePages(chapter: OfflineChapter) = ChapterPageCache(cache, chapter.files::get, { chapter.files[it].file }, ::decodePage)
 
@@ -363,6 +447,40 @@ internal class ReaderGateway(
         private val artworkIo = Dispatchers.IO.limitedParallelism(2)
     }
 
+    private suspend fun readRequest(request: JSONObject, onTiming: ((JSONObject?) -> Unit)? = null): JSONObject {
+        val method = request.getString("method")
+        if (method == "validate_session") {
+            currentCoroutineContext().ensureActive()
+            return invoke(request, onTiming = onTiming)
+        }
+        if (method !in sessionReadMethods) {
+            currentCoroutineContext().ensureActive()
+            return invoke(request, onTiming = onTiming)
+        }
+        val key = request.toString()
+        val pending = CompletableDeferred<JSONObject>()
+        pendingReads.putIfAbsent(key, pending)?.let { return JSONObject(it.await().toString()) }
+        try {
+            repeat(2) { attempt ->
+                currentCoroutineContext().ensureActive()
+                try {
+                    val result = invoke(JSONObject(key), onTiming = onTiming)
+                    currentCoroutineContext().ensureActive()
+                    pending.complete(result)
+                    return JSONObject(result.toString())
+                } catch (e: ApiFailure) {
+                    if (attempt == 1 || !e.retryable) throw e
+                    Log.w("JasmineApi", "Retrying read method=$method kind=${e.kind} code=${e.code}")
+                    delay(Random.nextLong(700, 1_201))
+                }
+            }
+            throw IOException("read failed")
+        } catch (e: Throwable) {
+            pending.completeExceptionally(e)
+            throw e
+        } finally { pendingReads.remove(key, pending) }
+    }
+
     private suspend fun <T> measuredApi(endpoint: String, request: JSONObject, decode: (JSONObject) -> T): T {
         val queued = SystemClock.elapsedRealtime()
         return withContext(background) {
@@ -370,7 +488,7 @@ internal class ReaderGateway(
             var nativeTiming: JSONObject? = null
             var outcome = "ok"
             try {
-                decode(invoke(request, onTiming = { nativeTiming = it }))
+                decode(readRequest(request, onTiming = { nativeTiming = it }))
             } catch (failure: ApiFailure) {
                 outcome = "kind=${failure.kind} code=${failure.code ?: "-"}"
                 throw failure
@@ -384,8 +502,8 @@ internal class ReaderGateway(
                     val http = it.getLong("http_ms")
                     val rust = it.getLong("rust_ms")
                     "http_ms=$http rust_other_ms=${(rust - http).coerceAtLeast(0)} " +
-                        "bridge_parse_ms=${(elapsed - rust).coerceAtLeast(0)}"
-                } ?: "http_ms=- rust_other_ms=- bridge_parse_ms=-"
+                        "outside_last_rust_ms=${(elapsed - rust).coerceAtLeast(0)}"
+                } ?: "http_ms=- rust_other_ms=- outside_last_rust_ms=-"
                 Log.println(if (outcome == "ok") Log.INFO else Log.WARN, "JasmineApi",
                     "endpoint=$endpoint host=$host queue_ms=${started - queued} elapsed_ms=$elapsed $timing result=$outcome")
             }

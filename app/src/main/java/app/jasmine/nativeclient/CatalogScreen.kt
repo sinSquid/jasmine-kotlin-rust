@@ -46,7 +46,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -78,7 +77,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -95,7 +94,7 @@ import kotlin.random.Random
 import org.json.JSONObject
 import androidx.compose.runtime.LaunchedEffect
 
-internal data class CatalogItem(val id: Long, val title: String, val author: String)
+internal data class CatalogItem(val id: Long, val title: String, val author: String, val updated: Long? = null)
 internal data class CatalogPage(val items: List<CatalogItem>, val total: Long?, val folders: List<Pair<Long, String>>)
 internal data class CatalogDirectory(
     val categories: List<Pair<String, String>>,
@@ -106,7 +105,7 @@ internal sealed interface CatalogQuery {
     val order: String
     fun payload(): JSONObject
 
-    data class Browse(val category: String = "", val period: String = "a", override val order: String = "mr") : CatalogQuery {
+    data class Browse(val category: String = "", val period: String = "a", override val order: String = "") : CatalogQuery {
         override fun payload(): JSONObject = JSONObject().put("kind", "browse").put("category", category).put("period", period)
     }
 
@@ -187,7 +186,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                         return@launch
                     }
                 }
-                val loaded = retryBrowse { gateway.catalogDirectory() }
+                val loaded = gateway.catalogDirectory()
                 applyDirectory(loaded)
                 directoryLoadedAt = SystemClock.elapsedRealtime()
 
@@ -302,15 +301,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
 
     private suspend fun fetchPage(request: CatalogQuery, page: Int): CatalogPage {
         if (request !is CatalogQuery.Browse) return gateway.catalog(request, page)
-        return retryBrowse { browsePage(request, page) }
-    }
-
-    private suspend fun <T> retryBrowse(fetch: suspend () -> T): T {
-        return try { fetch() } catch (failure: ApiFailure) {
-            if (!failure.retryable) throw failure
-            delay(Random.nextLong(700, 1_201))
-            fetch()
-        }
+        return browsePage(request, page)
     }
 
     fun fetch(fromScroll: Boolean = false) {
@@ -359,7 +350,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     }
 }
 
-internal val catalogOrders = listOf("mr" to "最新", "mv" to "最多浏览", "mp" to "最多图片", "tf" to "最多点赞")
+internal val catalogOrders = listOf("" to "默认", "mr" to "最新", "tf" to "最多点赞", "mv" to "最多浏览")
 private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周榜", "m" to "月榜")
 
 @Composable
@@ -439,7 +430,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                                 JasmineRetryButton("分类", onRetry = state::refreshDirectory)
                             } else if (state.directoryLoading && !state.directory?.categories.isNullOrEmpty()) {
                                 Box(Modifier.heightIn(min = 48.dp).widthIn(min = 60.dp), contentAlignment = Alignment.Center) {
-                                    JasmineLoadingLine("正在刷新分类")
+                                    JasmineLoadingDots("正在刷新分类")
                                 }
                             } else if (state.directory?.categories.isNullOrEmpty()) {
                                 Text("暂无分类")
@@ -492,49 +483,56 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
     if (onSearch != null && favorites == null) {
         val colors = MaterialTheme.colorScheme
         val dark = colors.surface.luminance() < 0.5f
-        var headerHeight by remember { mutableIntStateOf(0) }
-        val topPadding = statusBarInset + with(LocalDensity.current) { headerHeight.toDp() }
         val scrollingUnderHeader = state.gridState.canScrollBackward
-        val capture = if (scrollingUnderHeader) topBarBackdrop(topPadding) else Modifier
-        Box(layout.fillMaxSize()) {
-            CatalogGrid(
-                state, gateway, canOpen, columns = 4, autoLoad = true,
-                modifier = Modifier.fillMaxSize().then(capture), onReauthenticate = onReauthenticate,
-                topPadding = topPadding, bottomPadding = bottomPadding, onOpen = onOpen,
-            )
-            val tint = if (canBlurBackdrop) colors.surface.copy(alpha = if (dark) 0.80f else 0.76f) else colors.surface
-            val statusGlass = Modifier.drawWithCache {
-                val statusBottom = statusBarInset.toPx().coerceAtMost(size.height)
-                val fadeBottom = (statusBottom + 8.dp.toPx()).coerceAtMost(size.height)
-                val statusTint = if (scrollingUnderHeader) {
-                    colors.background.copy(alpha = if (dark) 0.80f else 0.76f)
-                } else {
-                    colors.background
-                }
-                val protection = Brush.verticalGradient(
-                    0f to statusTint.copy(alpha = if (scrollingUnderHeader) 0.86f else 1f),
-                    (statusBottom / fadeBottom.coerceAtLeast(1f)) to statusTint,
-                    1f to tint,
-                    endY = fadeBottom,
-                )
-                onDrawBehind {
-                    if (statusBottom > 0f) {
-                        drawRect(protection, size = Size(size.width, fadeBottom))
-                        drawRect(tint, topLeft = Offset(0f, fadeBottom), size = Size(size.width, size.height - fadeBottom))
+        SubcomposeLayout(layout.fillMaxSize()) { constraints ->
+            val header = subcompose("header") {
+                val tint = if (canBlurBackdrop) colors.surface.copy(alpha = if (dark) 0.80f else 0.76f) else colors.surface
+                val statusGlass = Modifier.drawWithCache {
+                    val statusBottom = statusBarInset.toPx().coerceAtMost(size.height)
+                    val fadeBottom = (statusBottom + 8.dp.toPx()).coerceAtMost(size.height)
+                    val statusTint = if (scrollingUnderHeader) {
+                        colors.background.copy(alpha = if (dark) 0.80f else 0.76f)
                     } else {
-                        drawRect(tint)
+                        colors.background
+                    }
+                    val protection = Brush.verticalGradient(
+                        0f to statusTint.copy(alpha = if (scrollingUnderHeader) 0.86f else 1f),
+                        (statusBottom / fadeBottom.coerceAtLeast(1f)) to statusTint,
+                        1f to tint,
+                        endY = fadeBottom,
+                    )
+                    onDrawBehind {
+                        if (statusBottom > 0f) {
+                            drawRect(protection, size = Size(size.width, fadeBottom))
+                            drawRect(tint, topLeft = Offset(0f, fadeBottom), size = Size(size.width, size.height - fadeBottom))
+                        } else {
+                            drawRect(tint)
+                        }
                     }
                 }
-            }
-            Surface(
-                modifier = Modifier.fillMaxWidth().then(statusGlass),
-                color = Color.Transparent,
-                contentColor = colors.onSurface,
-            ) {
-                Column(Modifier.padding(top = statusBarInset).onSizeChanged { headerHeight = it.height }) {
-                    controls()
-                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
+                Surface(
+                    modifier = Modifier.fillMaxWidth().then(statusGlass),
+                    color = Color.Transparent,
+                    contentColor = colors.onSurface,
+                ) {
+                    Column(Modifier.padding(top = statusBarInset)) {
+                        controls()
+                        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
+                    }
                 }
+            }.single().measure(constraints.copy(minHeight = 0))
+            val content = subcompose("grid") {
+                val topPadding = with(LocalDensity.current) { header.height.toDp() }
+                val capture = if (scrollingUnderHeader) topBarBackdrop(topPadding) else Modifier
+                CatalogGrid(
+                    state, gateway, canOpen, columns = 4, autoLoad = true,
+                    modifier = Modifier.fillMaxSize().then(capture), onReauthenticate = onReauthenticate,
+                    topPadding = topPadding, bottomPadding = bottomPadding, onOpen = onOpen,
+                )
+            }.single().measure(constraints)
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                content.placeRelative(0, 0)
+                header.placeRelative(0, 0)
             }
         }
     } else {
@@ -701,7 +699,7 @@ internal fun CatalogGrid(
                     if (openingAlbum == item.id && loadingHasWaited(150)) {
                         Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center) {
-                            JasmineLoadingLine("正在打开${item.title}", 24.dp, delayMillis = 0)
+                            JasmineLoadingDots("正在打开${item.title}", 24.dp, delayMillis = 0)
                         }
                     }
                 }
@@ -719,7 +717,7 @@ internal fun CatalogGrid(
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Box(Modifier.fillMaxWidth().heightIn(min = 60.dp), contentAlignment = Alignment.Center) {
                     if (discover) {
-                        if (state.loading) JasmineLoadingLine("正在加载下一页列表", 24.dp)
+                        if (state.loading) JasmineLoadingDots("正在加载下一页列表", 24.dp)
                     } else if (state.loading || !autoLoad || retryFooter) {
                         CatalogLoadStatus(state, onReauthenticate)
                     }
@@ -759,7 +757,7 @@ internal fun CatalogGridSkeleton(
 @Composable
 private fun CatalogLoadStatus(state: CatalogState, onReauthenticate: (() -> Unit)?) {
     when {
-        state.loading -> JasmineLoadingLine("正在加载下一页列表")
+        state.loading -> JasmineLoadingDots("正在加载下一页列表")
         state.loginRequired && onReauthenticate != null -> {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("收藏需要重新登录", color = MaterialTheme.colorScheme.onSurfaceVariant)

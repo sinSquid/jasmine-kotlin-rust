@@ -67,6 +67,7 @@ impl ReaderClient {
         let start = Instant::now();
         let (mut response, stamp) = match kind {
             RouteKind::Api => {
+                self.ensure_session()?;
                 let url = self
                     .api_origin
                     .join("categories/filter")
@@ -82,9 +83,10 @@ impl ReaderClient {
             RouteKind::Images => {
                 let url = self
                     .image_origin
-                    .join("media/albums/438516_3x4.jpg")
+                    .join("media/photos/438516/00001.webp")
                     .map_err(|_| ReaderError::Configuration)?;
-                (self.http.get(url).send()?, None)
+                (self.send_bound(self.http.get(url).header("Accept", "image/*")
+                    .header("Referer", self.api_origin.as_str()).header("X-Requested-With", "com.JMComic3.app"))?, None)
             }
         };
         let status = response.status().as_u16();
@@ -95,7 +97,8 @@ impl ReaderClient {
         std::io::Read::read_exact(&mut response, &mut first)?;
         let first_byte_ms = start.elapsed().as_millis() as u64;
         let mut bytes = Vec::from(first);
-        bytes.extend(read_body(response, API_RESPONSE_LIMIT - 1)?);
+        let limit = if stamp.is_some() { API_RESPONSE_LIMIT } else { super::IMAGE_RESPONSE_LIMIT };
+        bytes.extend(read_body(response, limit - 1)?);
         let milliseconds = start.elapsed().as_millis() as u64;
         if let Some(stamp) = stamp {
             let payload = api_data(&bytes, &stamp)?;
@@ -113,7 +116,7 @@ impl ReaderClient {
             let reader =
                 image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
             let (w, h) = reader.into_dimensions().map_err(|_| ReaderError::Image)?;
-            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 4_194_304 {
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > super::MAX_IMAGE_PIXELS {
                 return Err(ReaderError::Image);
             }
             image::load_from_memory(&bytes).map_err(|_| ReaderError::Image)?;

@@ -199,7 +199,7 @@ internal fun DailyCheckInCard(state: DailyCheckIn) {
                     Text(if (state.signed) "今日已签到" else "每日签到", style = typography.titleMedium)
                     if (waiting) {
                         Box(Modifier.height(16.dp), contentAlignment = Alignment.CenterStart) {
-                            JasmineLoadingLine("正在处理签到", width = 34.dp)
+                            JasmineLoadingDots("正在处理签到", width = 34.dp)
                         }
                     } else if (subtitle.isNotEmpty()) {
                         Text(subtitle, color = colors.onSurfaceVariant, style = typography.bodySmall)
