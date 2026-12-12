@@ -314,7 +314,7 @@ internal enum class JasmineGlyph {
     Clock, Lock, Warning, ClearGroup,
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
     Favorite, FavoriteFilled, Download, DownloadBatch, ChapterList, Info,
-    FolderManage, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
+    FolderManage, FolderMove, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
     CalendarTime, SortOrder, Star, Refresh, Check,
 }
 
@@ -459,6 +459,11 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(6f to 8f, 7f to 20f, 17f to 20f, 18f to 8f)
                 shape(10f to 10f, 10f to 16.5f)
                 shape(14f to 10f, 14f to 16.5f)
+            }
+            JasmineGlyph.FolderMove -> {
+                shape(3f to 19f, 3f to 5f, 9f to 5f, 12f to 8f, 21f to 8f, 21f to 19f, 3f to 19f)
+                shape(8f to 13.5f, 16f to 13.5f)
+                shape(13f to 11f, 16f to 13.5f, 13f to 16f)
             }
             JasmineGlyph.BookTrash -> {
                 shape(11f to 20f, 4f to 20f, 4f to 4f, 18f to 4f, 18f to 9f)

@@ -74,6 +74,8 @@ fn measure_http<T>(action: impl FnOnce() -> T) -> T {
 
 #[derive(Debug, Error)]
 pub enum ReaderError {
+    #[error("{0}")]
+    ChapterData(Box<ReaderError>),
     #[error("invalid server URL or proxy configuration")]
     Configuration,
     #[error("device clock cannot be used for the request")]
@@ -769,9 +771,8 @@ impl ReaderClient {
         }
         self.ensure_session()?;
         let id = chapter_id.to_string();
-        let (response, timestamp) = self.api_get("chapter", &[("id", &id)], false)?;
-        let payload = api_data(&read_body(response, API_RESPONSE_LIMIT)?, &timestamp)?;
-        let mut chapter = parse_chapter(payload, album_id, chapter_id)?;
+        let (mut chapter, timestamp) = self.chapter_data(album_id, chapter_id, &id)
+            .map_err(|error| ReaderError::ChapterData(Box::new(error)))?;
         let (response, _) = self.api_get(
             "chapter_view_template",
             &[
@@ -793,6 +794,12 @@ impl ReaderClient {
             .and_then(|value| value.trim().parse().ok())
             .ok_or(ReaderError::Response)?;
         Ok(chapter)
+    }
+
+    fn chapter_data(&self, album_id: u64, chapter_id: u64, id: &str) -> Result<(Chapter, String), ReaderError> {
+        let (response, timestamp) = self.api_get("chapter", &[("id", id)], false)?;
+        let payload = api_data(&read_body(response, API_RESPONSE_LIMIT)?, &timestamp)?;
+        Ok((parse_chapter(payload, album_id, chapter_id)?, timestamp))
     }
 
     fn ensure_session(&self) -> Result<(), ReaderError> {
@@ -1937,6 +1944,84 @@ mod tests {
             .write_to(&mut output, ImageFormat::Png)
             .unwrap();
         output.into_inner()
+    }
+
+    #[test]
+    fn chapter_retry_only_for_metadata_endpoint() {
+        for failed_path in ["/setting", "/chapter?", "/chapter_view_template?"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                for connection in listener.incoming().take(3) {
+                    let mut socket = connection.unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut first = String::new();
+                    reader.read_line(&mut first).unwrap();
+                    let mut timestamp = String::new();
+                    for line in reader.lines() {
+                        let line = line.unwrap();
+                        if line.is_empty() { break }
+                        if let Some(value) = line.strip_prefix("tokenparam: ") {
+                            timestamp = value.split(',').next().unwrap().to_owned();
+                        }
+                    }
+                    if first.starts_with(&format!("GET {failed_path}")) {
+                        write!(socket, "HTTP/1.1 500 Failure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        break;
+                    }
+                    let value = if first.starts_with("GET /setting") { "{}" } else { CHAPTER };
+                    let payload = encrypted_envelope(value, &timestamp);
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).unwrap();
+                    socket.write_all(&payload).unwrap();
+                }
+            });
+            let client = ReaderClient::new(&origin, &origin, None).unwrap();
+            let error = client.chapter(438516, 438516).unwrap_err();
+            if failed_path == "/chapter?" {
+                assert!(matches!(error, ReaderError::ChapterData(inner) if matches!(*inner, ReaderError::Http(500))));
+            } else {
+                assert!(matches!(error, ReaderError::Http(500)));
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn route_probes_require_valid_business_responses() {
+        for (api, status, body, succeeds) in [
+            (true, 200, r#"{"content":[]}"#, true),
+            (true, 200, r#"{"other":[]}"#, false),
+            (true, 200, r#"{"content":[{"id":0,"name":"x"}]}"#, false),
+            (true, 500, "", false),
+            (true, 429, "", false),
+            (false, 200, "png", true),
+            (false, 200, "<html>error</html>", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                assert!(first.starts_with(if api { "GET /categories/filter?" } else { "GET /media/albums/438516_3x4.jpg " }));
+                let mut stamp = String::new();
+                for line in reader.lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() { break; }
+                    if let Some(v) = line.strip_prefix("tokenparam: ") { stamp = v.split(',').next().unwrap().to_owned(); }
+                }
+                let bytes = if api { encrypted_envelope(body, &stamp) }
+                    else if body == "png" { stripe_fixture() } else { body.as_bytes().to_vec() };
+                write!(socket,"HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nRetry-After: 30\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
+                socket.write_all(&bytes).unwrap();
+            });
+            let client = ReaderClient::new(&origin, &origin, None).unwrap();
+            let result = client.probe_route(if api { RouteKind::Api } else { RouteKind::Images });
+            assert_eq!(result.is_ok(), succeeds);
+            if status == 429 { assert!(matches!(result, Err(ReaderError::RateLimited(Some(v))) if v == "30")); }
+            server.join().unwrap();
+        }
     }
 
     fn encrypted_envelope(text: &str, time: &str) -> Vec<u8> {

@@ -44,14 +44,14 @@ internal data class DownloadEntry(
     val downloadedPages: Int,
 )
 
-internal data class OfflineChapter(val title: String, val files: List<PageLocation>)
+internal data class OfflineChapter(val title: String, val files: List<PageLocation>, val next: ChapterLink? = null)
 
-internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_downloads.db", null, 1) {
+internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applicationContext, "jasmine_downloads.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE downloads (
             account INTEGER NOT NULL, album INTEGER NOT NULL, chapter INTEGER NOT NULL,
             album_title TEXT NOT NULL, chapter_title TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0,
-            manifest TEXT, state TEXT NOT NULL DEFAULT 'queued', PRIMARY KEY(account, album, chapter)
+            next_id INTEGER, next_title TEXT, manifest TEXT, state TEXT NOT NULL DEFAULT 'queued', PRIMARY KEY(account, album, chapter)
         )""".trimIndent())
         db.execSQL("""CREATE TABLE download_pages (
             account INTEGER NOT NULL, album INTEGER NOT NULL, chapter INTEGER NOT NULL, page INTEGER NOT NULL,
@@ -61,14 +61,19 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        error("Unsupported offline database version $oldVersion → $newVersion")
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE downloads ADD COLUMN next_id INTEGER")
+            db.execSQL("ALTER TABLE downloads ADD COLUMN next_title TEXT")
+        }
     }
 
-    fun enqueue(key: DownloadKey, albumTitle: String, chapterTitle: String) {
+    fun enqueue(key: DownloadKey, albumTitle: String, chapterTitle: String, next: ChapterLink?) {
         writableDatabase.insertWithOnConflict("downloads", null, values(key).apply {
             put("album_title", albumTitle)
             put("chapter_title", chapterTitle)
         }, SQLiteDatabase.CONFLICT_IGNORE)
+        writableDatabase.execSQL("UPDATE downloads SET next_id=?, next_title=? WHERE account=? AND album=? AND chapter=?",
+            arrayOf(next?.id, next?.title, key.account, key.album, key.chapter))
         changed()
     }
 
@@ -177,7 +182,12 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         check(entry.state == "ready" && entry.total > 0)
         val downloaded = pages(entry.key)
         val files = List(entry.total) { index -> downloaded.getValue(index).also { check(it.file.isFile) } }
-        return OfflineChapter(entry.chapterTitle, files)
+        val key = entry.key
+        val next = readableDatabase.rawQuery("SELECT next_id,next_title FROM downloads WHERE account=? AND album=? AND chapter=?",
+            arrayOf(key.account.toString(), key.album.toString(), key.chapter.toString())).use {
+            if (it.moveToFirst() && !it.isNull(0)) ChapterLink(it.getLong(0), it.getString(1)) else null
+        }
+        return OfflineChapter(entry.chapterTitle, files, next)
     }
 
     fun delete(key: DownloadKey, root: File) {
@@ -234,10 +244,11 @@ internal class OfflineDownloads(
     private val offlineRoot = context.filesDir.resolve("offline-images")
 
     suspend fun enqueue(account: Long?, album: Album, chapters: List<ChapterLink>) = withContext(Dispatchers.IO) {
+        val successors = album.chapters.zipWithNext().associate { (current, next) -> current.id to next }
         for (chapter in chapters) {
             val key = DownloadKey(account ?: 0L, album.id, chapter.id)
             chapterLock(key).withLock {
-                store.enqueue(key, album.title, chapter.title)
+                store.enqueue(key, album.title, chapter.title, successors[chapter.id])
                 schedule(key)
             }
         }

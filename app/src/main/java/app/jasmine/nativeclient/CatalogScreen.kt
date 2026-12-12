@@ -162,6 +162,16 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
 
     val weekly by lazy { DiscoverWeeklyState(gateway, scope) }
 
+    private fun applyDirectory(loaded: CatalogDirectory) {
+        directory = loaded
+        val fallback = loaded.categories.firstOrNull()?.first
+        if (fallback != null && loaded.categories.none { it.first == browseQuery.category }) {
+            val next = browseQuery.copy(category = fallback)
+            if (query is CatalogQuery.Browse) submit(next)
+            else browseQuery = next
+        }
+    }
+
     fun refreshDirectory() {
         if (directoryLoading) return
         if (directoryLoadedAt?.let { SystemClock.elapsedRealtime() - it < 5 * 60_000L } == true) return
@@ -169,15 +179,18 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         directoryFailed = false
         scope.launch {
             try {
-                val loaded = gateway.catalogDirectory()
-                directory = loaded
-                directoryLoadedAt = SystemClock.elapsedRealtime()
-                val fallback = loaded.categories.firstOrNull()?.first
-                if (fallback != null && loaded.categories.none { it.first == browseQuery.category }) {
-                    val next = browseQuery.copy(category = fallback)
-                    if (query is CatalogQuery.Browse) submit(next)
-                    else browseQuery = next
+                if (directory == null) gateway.cachedDirectory()?.let { (savedAt, cached) ->
+                    applyDirectory(cached)
+                    val age = System.currentTimeMillis() - savedAt
+                    if (age in 0 until 300_000L) {
+                        directoryLoadedAt = SystemClock.elapsedRealtime() - age
+                        return@launch
+                    }
                 }
+                val loaded = retryBrowse { gateway.catalogDirectory() }
+                applyDirectory(loaded)
+                directoryLoadedAt = SystemClock.elapsedRealtime()
+
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
@@ -289,12 +302,14 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
 
     private suspend fun fetchPage(request: CatalogQuery, page: Int): CatalogPage {
         if (request !is CatalogQuery.Browse) return gateway.catalog(request, page)
-        return try {
-            browsePage(request, page)
-        } catch (failure: ApiFailure) {
+        return retryBrowse { browsePage(request, page) }
+    }
+
+    private suspend fun <T> retryBrowse(fetch: suspend () -> T): T {
+        return try { fetch() } catch (failure: ApiFailure) {
             if (!failure.retryable) throw failure
             delay(Random.nextLong(700, 1_201))
-            browsePage(request, page)
+            fetch()
         }
     }
 

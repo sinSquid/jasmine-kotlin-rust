@@ -168,14 +168,17 @@ internal fun FavoriteFolderManager(
 
 @Composable
 internal fun FavoriteMoveDialog(folders: List<Pair<Long, String>>, close: () -> Unit, move: (Long) -> Unit) {
-    JasmineDialog(
-        title = "移动到收藏夹",
+    JasmineModal(
         onDismissRequest = close,
-        actions = { dismiss -> TextButton(onClick = dismiss) { Text("取消") } },
+        layout = ModalLayout(width = ModalSize.Fraction(0.85f), height = ModalSize.Fixed(350.dp),
+            maxWidth = null, maxHeight = null, contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp)),
+        dismissLabel = "关闭收藏夹选择",
     ) {
-        LazyColumn(Modifier.heightIn(max = 360.dp)) {
-            items((listOf(0L to "默认收藏夹") + folders).distinctBy { it.first }) { (folder, name) ->
-                TextButton(onClick = { move(folder) }) { Text(name) }
+        LazyColumn(Modifier.fillMaxWidth()) {
+            items((listOf(0L to "默认收藏夹") + folders).distinctBy { it.first }, key = { it.first }) { (folder, name) ->
+                TextButton(onClick = { move(folder) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text(name, Modifier.fillMaxWidth(), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
             }
         }
     }

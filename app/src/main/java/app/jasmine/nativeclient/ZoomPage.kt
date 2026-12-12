@@ -97,7 +97,7 @@ internal fun ZoomedReaderPage(
     zoom: ReaderZoom,
     modifier: Modifier,
     onTap: (Offset) -> Unit,
-    onReset: () -> Unit,
+    doubleTap: Boolean, onReset: () -> Unit,
 ) {
     val page = zoom.page
     val scale = zoom.scale
@@ -119,7 +119,7 @@ internal fun ZoomedReaderPage(
     val preview = remember(page.bitmap) { page.bitmap.asImageBitmap() }
     Canvas(
         modifier.clipToBounds().background(Color.Black)
-            .pointerInput(zoom) { detectTapGestures(onTap = onTap, onDoubleTap = { onReset() }) }
+            .pointerInput(zoom, doubleTap) { detectTapGestures(onTap = onTap, onDoubleTap = if (doubleTap) ({ onReset() }) else null) }
             .pointerInput(zoom) {
                 detectTransformGestures { anchor, pan, factor, _ ->
                     if (!zoom.apply(anchor, pan, factor)) onReset()

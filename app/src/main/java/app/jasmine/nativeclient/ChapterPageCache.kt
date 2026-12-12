@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 internal class ChapterPageCache(
     private val cache: ReaderCache,
     private val locate: (Int) -> PageLocation,
+    private val localPreview: (Int) -> java.io.File?,
     private val decode: (PageLocation, Int) -> ReaderPage,
 ) {
     private val chapterKey = Any()
@@ -83,6 +84,16 @@ internal class ChapterPageCache(
         }
     }
 
+    suspend fun thumbnail(index: Int, edge: Int) = withContext(thumbnailIo) {
+        val file = locations[index]?.file ?: localPreview(index) ?: return@withContext null
+        val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.path, options)
+        if (options.outWidth <= 0 || options.outHeight <= 0) return@withContext null
+        var sample = 1
+        while (maxOf(options.outWidth, options.outHeight) / sample > edge * 2) sample *= 2
+        android.graphics.BitmapFactory.decodeFile(file.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
     fun release() = synchronized(keys) {
         released = true
         keys.evictAll()
@@ -114,6 +125,7 @@ internal class ChapterPageCache(
     }
 
     companion object {
+        private val thumbnailIo = Dispatchers.IO.limitedParallelism(1)
         private val readerIo = Dispatchers.IO.limitedParallelism(2)
         private val preloadIo = Dispatchers.IO.limitedParallelism(1)
     }

@@ -73,6 +73,9 @@ import androidx.compose.ui.unit.sp
 @Composable
 internal fun detailChapterTextStyle(): TextStyle = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp)
 
+internal class EntryChapterFailure(cause: Exception) : Exception(cause)
+internal class EntryImageFailure(cause: Exception) : Exception(cause)
+
 private class ChapterOpening(val targetId: Long, val open: suspend () -> Unit)
 
 @Composable
@@ -127,8 +130,12 @@ internal fun AlbumScreen(
                 request.open()
             } catch (canceled: CancellationException) {
                 throw canceled
-            } catch (_: Exception) {
+            } catch (_: EntryChapterFailure) {
                 if (pendingChapter === request) retryChapter = request
+            } catch (error: Exception) {
+                if (pendingChapter === request) toast.show(
+                    if (error is EntryImageFailure) "页面图片加载失败，可重新点击阅读" else "打开阅读器失败，可重新点击阅读",
+                    ToastTone.Failure)
             } finally {
                 if (pendingChapter === request) pendingChapter = null
             }
@@ -148,7 +155,7 @@ internal fun AlbumScreen(
                             Row(Modifier.fillMaxWidth().heightIn(min = if (account != null && album.favorite != null) 48.dp else 0.dp), verticalAlignment = Alignment.Top) {
                                 val titleStyle = MaterialTheme.typography.headlineSmall
                                 Text(
-                                    album.title, Modifier.weight(1f).padding(end = if (account != null && album.favorite != null) 48.dp else 0.dp),
+                                    album.title, Modifier.weight(1f).padding(end = if (account == null || album.favorite == null) 0.dp else if (album.favorite == true) 96.dp else 48.dp),
                                     style = titleStyle.copy(fontSize = (titleStyle.fontSize.value - 4).sp,
                                         lineHeight = (titleStyle.lineHeight.value - 4).sp),
                                     fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -161,28 +168,28 @@ internal fun AlbumScreen(
                             if (album.tags.isNotEmpty()) AlbumSearchTerms(
                                 album.tags, " · ", MaterialTheme.typography.labelMedium, enabled && !posting, maxLines = 3,
                             ) { onSearchTerm(it, 3) }
-                            if (account != null && album.favorite == true) {
-                                TextButton(enabled = enabled, onClick = onMove) { Text("移动收藏") }
-                            }
                         }
                     }
                     val favorite = album.favorite
                     if (account != null && favorite != null) {
-                        IconButton(
-                            onClick = onFavorite,
-                            enabled = enabled,
-                            modifier = Modifier.align(Alignment.TopEnd).size(48.dp).semantics {
-                                contentDescription = if (favorite) "取消收藏" else "加入收藏"
-                            },
-                        ) {
-                            JasmineIcon(
-                                if (favorite) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
-                                color = when {
-                                    !enabled -> colors.onSurface.copy(alpha = 0.38f)
-                                    favorite -> LocalActionIconColors.current.favorite
-                                    else -> colors.onSurfaceVariant
+                        Row(Modifier.align(Alignment.TopEnd)) {
+                            if (favorite) ShelfIconButton(JasmineGlyph.FolderMove, "移至收藏夹", enabled, onClick = onMove)
+                            IconButton(
+                                onClick = onFavorite,
+                                enabled = enabled,
+                                modifier = Modifier.size(48.dp).semantics {
+                                    contentDescription = if (favorite) "取消收藏" else "加入收藏"
                                 },
-                            )
+                            ) {
+                                JasmineIcon(
+                                    if (favorite) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
+                                    color = when {
+                                        !enabled -> colors.onSurface.copy(alpha = 0.38f)
+                                        favorite -> LocalActionIconColors.current.favorite
+                                        else -> colors.onSurfaceVariant
+                                    },
+                                )
+                            }
                         }
                     }
                 }

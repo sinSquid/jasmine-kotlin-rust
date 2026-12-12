@@ -1,4 +1,5 @@
 package app.jasmine.nativeclient
+import kotlinx.coroutines.CancellationException
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -37,10 +38,10 @@ internal data class PageLocation(val file: File, val width: Int, val height: Int
 }
 internal class WebsiteVerificationRequired : IOException()
 internal class FavoriteLoginRequired : IOException()
-internal class ApiFailure(val kind: String, val code: Long?, val retryAfter: String? = null) : IOException() {
+internal class ApiFailure(val kind: String, val code: Long?, val retryAfter: String? = null, val stage: String? = null) : IOException() {
     val loginRejected: Boolean get() = kind == "authentication" || code == 401L
     val rateLimited: Boolean get() = code == 429L && (kind == "http" || kind == "service")
-    val retryable: Boolean get() = kind == "timeout" || (kind == "http" && (code == 500L || code != null && code in 502L..504L))
+    val retryable: Boolean get() = kind == "timeout" || kind == "connection" || (kind == "http" && (code == 500L || code != null && code in 502L..504L))
     val userMessage: String get() = when {
         rateLimited -> "请求过于频繁，请稍后再试"
         kind == "timeout" -> "列表请求超时"
@@ -88,10 +89,13 @@ internal class ReaderCache(private val directory: File) {
 internal class ReaderGateway(
     private val cache: ReaderCache,
     private val api: String?,
-    private val images: String?,
+    @Volatile private var images: String?,
     private val proxy: String? = null,
     private val session: AccountSession? = null,
+    private val preferences: PrivatePreferences? = null,
 ) {
+    fun updateImages(origin: String?) { images = origin }
+
     private val apiOrigin = api ?: NetworkRoute.Api.defaultOrigin
 
     fun browseOnCooldown(): Boolean {
@@ -103,7 +107,14 @@ internal class ReaderGateway(
     }
 
     suspend fun probeRoute(route: NetworkRoute): JSONObject = withContext(Dispatchers.IO) {
-        invoke(JSONObject().put("method", "probe_route").put("kind", route.key), includeAccount = false)
+        val origin = if (route == NetworkRoute.Api) apiOrigin else images ?: route.defaultOrigin
+        if ((browseCooldowns[origin] ?: 0) > SystemClock.elapsedRealtime()) throw ApiFailure("http", 429)
+        try {
+            invoke(JSONObject().put("method", "probe_route").put("kind", route.key), includeAccount = false)
+        } catch (e: ApiFailure) {
+            if (e.rateLimited) coolDown(origin, e.retryAfter)
+            throw e
+        }
     }
 
     suspend fun refreshRoutes(): RouteRefresh = withContext(Dispatchers.IO) {
@@ -114,10 +125,30 @@ internal class ReaderGateway(
         invoke(JSONObject().put("method", "weekly_options"))
     }
 
-    suspend fun catalogDirectory(): CatalogDirectory = measuredApi("categories", JSONObject().put("method", "catalog_directory")) { data ->
+    private val directoryKey get() = "catalog_directory:$apiOrigin"
+
+    suspend fun cachedDirectory(): Pair<Long, CatalogDirectory>? {
+        val raw = preferences?.load(directoryKey) ?: return null
+        return runCatching {
+            val stored = JSONObject(raw)
+            stored.getLong("time") to parseDirectory(stored.getJSONObject("data"))
+        }.getOrNull()
+    }
+
+    suspend fun catalogDirectory(): CatalogDirectory {
+        val data = measuredApi("categories", JSONObject().put("method", "catalog_directory")) { it }
+        val directory = parseDirectory(data)
+        try {
+            preferences?.save(directoryKey, JSONObject().put("time", System.currentTimeMillis()).put("data", data).toString())
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { Log.w("JasmineApi", "Failed to persist category directory") }
+        return directory
+    }
+
+    private fun parseDirectory(data: JSONObject): CatalogDirectory {
         val categories = data.getJSONArray("categories")
         val blocks = data.getJSONArray("blocks")
-        CatalogDirectory(
+        return CatalogDirectory(
             categories = List(categories.length()) { index ->
                 val category = categories.getJSONObject(index)
                 category.getString("slug") to category.getString("name")
@@ -272,10 +303,17 @@ internal class ReaderGateway(
 
     fun onlinePages(chapter: Chapter) = ChapterPageCache(cache,
         locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, directory) } },
+        localPreview = { index ->
+            val data = chapter.payload
+            val name = data.getJSONArray("pages").getString(index)
+            cache.read(session?.uid) { root ->
+                root.resolve("${data.getLong("album_id")}/${data.getLong("chapter_id")}/${data.getLong("scramble_id")}-$name.png").takeIf { it.isFile }
+            }
+        },
         decode = { location, width -> cache.read(session?.uid) { decodePage(location, width) } },
     )
 
-    fun offlinePages(chapter: OfflineChapter) = ChapterPageCache(cache, chapter.files::get, ::decodePage)
+    fun offlinePages(chapter: OfflineChapter) = ChapterPageCache(cache, chapter.files::get, { chapter.files[it].file }, ::decodePage)
 
     suspend fun downloadPage(chapter: Chapter, index: Int, root: File): PageLocation = withContext(Dispatchers.IO) {
         fetch(chapter, index, root)
@@ -299,6 +337,11 @@ internal class ReaderGateway(
         }
 
         private val browseCooldowns = ConcurrentHashMap<String, Long>()
+
+        private fun coolDown(origin: String, header: String?) {
+            val now = SystemClock.elapsedRealtime()
+            browseCooldowns.merge(origin, now + retryAfterMillis(header).coerceAtMost(Long.MAX_VALUE - now), ::maxOf)
+        }
 
         private fun retryAfterMillis(value: String?): Long {
             val header = value?.trim() ?: return 5_000L
@@ -324,20 +367,12 @@ internal class ReaderGateway(
         val queued = SystemClock.elapsedRealtime()
         return withContext(background) {
             val started = SystemClock.elapsedRealtime()
-            val browse = endpoint == "categories/filter"
-            if (browse && browseOnCooldown()) throw ApiFailure("http", 429)
-
             var nativeTiming: JSONObject? = null
             var outcome = "ok"
             try {
                 decode(invoke(request, onTiming = { nativeTiming = it }))
             } catch (failure: ApiFailure) {
                 outcome = "kind=${failure.kind} code=${failure.code ?: "-"}"
-                if (browse && failure.rateLimited) {
-                    val now = SystemClock.elapsedRealtime()
-                    val after = retryAfterMillis(failure.retryAfter).coerceAtMost(Long.MAX_VALUE - now)
-                    browseCooldowns.merge(apiOrigin, now + after, ::maxOf)
-                }
                 throw failure
             } catch (error: Exception) {
                 outcome = "kind=local"
@@ -359,7 +394,7 @@ internal class ReaderGateway(
 
     private fun invoke(request: JSONObject, includeAccount: Boolean = true, onTiming: ((JSONObject?) -> Unit)? = null): JSONObject {
         if (api != null) request.put("api", api)
-        if (images != null) request.put("images", images)
+        images?.let { request.put("images", it) }
         if (proxy != null) request.put("proxy", proxy)
         val owner = session?.takeIf { includeAccount && request.optString("method") != "login" }
         val snapshot = owner?.let { SessionVault.begin(it) }
@@ -425,6 +460,12 @@ internal class ReaderGateway(
     }
 
     private fun perform(request: JSONObject, snapshot: SessionVault.Request?, onTiming: ((JSONObject?) -> Unit)?): JSONObject {
+        val origin = when (request.getString("method")) {
+            "probe_route", "refresh_routes", "discussion_login", "publish_comment" -> null
+            "page", "cover", "avatar" -> request.optString("images").ifEmpty { NetworkRoute.Images.defaultOrigin }
+            else -> apiOrigin
+        }
+        if (origin != null && (browseCooldowns[origin] ?: 0) > SystemClock.elapsedRealtime()) throw ApiFailure("http", 429)
         if (snapshot != null) request.put("session", snapshot.payload)
         val response = NativeCore.request(request.toString()) ?: throw IOException("reader unavailable")
         val parsed = JSONObject(response)
@@ -435,10 +476,12 @@ internal class ReaderGateway(
             if (error == "website_verification_required") throw WebsiteVerificationRequired()
             if (error == "favorite_login_required") throw FavoriteLoginRequired()
             parsed.optJSONObject("api_failure")?.let { failure ->
+                if (origin != null && failure.optLong("code") == 429L) coolDown(origin, failure.optString("retry_after"))
                 throw ApiFailure(
                     failure.getString("kind"),
                     if (failure.isNull("code")) null else failure.getLong("code"),
                     if (failure.isNull("retry_after")) null else failure.getString("retry_after"),
+                    if (failure.isNull("stage")) null else failure.getString("stage"),
                 )
             }
             throw IOException(error)

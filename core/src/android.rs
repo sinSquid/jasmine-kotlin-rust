@@ -43,7 +43,11 @@ impl DispatchError {
         match self {
             Self::Message(message) => json!({"error": message}),
             Self::Api(error) => {
-                let failure = match &error {
+                let (cause, chapter_data) = match &error {
+                    ReaderError::ChapterData(inner) => (inner.as_ref(), true),
+                    other => (other, false),
+                };
+                let mut failure = match cause {
                     ReaderError::Network(source) if source.is_timeout() => json!({"kind": "timeout"}),
                     ReaderError::ResponseTimeout => json!({"kind": "timeout"}),
                     ReaderError::Network(source) if source.is_connect() => json!({"kind": "connection"}),
@@ -55,6 +59,7 @@ impl DispatchError {
                     ReaderError::Response | ReaderError::ResponseTooLarge => json!({"kind": "response"}),
                     _ => json!({"kind": "other"}),
                 };
+                if chapter_data { failure["stage"] = json!("chapter_data"); }
                 json!({"error": error.to_string(), "api_failure": failure})
             }
         }
@@ -143,7 +148,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
         Operation::ProbeRoute { kind } => {
             let client = ReaderClient::new(api, images, request.proxy.as_deref())
                 .map_err(|error| error.to_string())?;
-            return serde_json::to_value(client.probe_route(kind).map_err(|error| error.to_string())?)
+            return serde_json::to_value(client.probe_route(kind).map_err(DispatchError::Api)?)
                 .map_err(|_| "invalid reader response".into());
         }
         Operation::RefreshRoutes => {
