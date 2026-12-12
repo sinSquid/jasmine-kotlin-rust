@@ -333,7 +333,7 @@ internal enum class JasmineGlyph {
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
     Favorite, FavoriteFilled, Bookmark, BookmarkFilled, Download, DownloadBatch, ChapterList, Info,
     FolderManage, FolderMove, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
-    CalendarTime, SortOrder, Star, Refresh, Check, ReadBeginning, ReadContinue,
+    CalendarTime, SortOrder, Star, Refresh, Check, ReadBeginning,
 }
 
 internal enum class MainTab(val label: String, val icon: JasmineGlyph, val color: Color, val darkColor: Color) {
@@ -434,15 +434,9 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                 shape(6f to 6f, 18f to 18f)
                 shape(18f to 6f, 6f to 18f)
             }
-            JasmineGlyph.ReadBeginning, JasmineGlyph.ReadContinue -> {
-                box(3.5f, 3f, 17f, 18f)
-                shape(6.5f to 3f, 6.5f to 21f)
-                if (glyph == JasmineGlyph.ReadBeginning) {
-                    shape(9f to 10f, 9f to 16f)
-                    shape(16f to 10f, 11f to 13f, 16f to 16f, closed = true)
-                } else {
-                    shape(11f to 9f, 17f to 13f, 11f to 17f, closed = true)
-                }
+            JasmineGlyph.ReadBeginning -> {
+                drawArc(color, 217f, -307f, false, point(4f, 4f), Size(16f * scale, 16f * scale), style = stroke)
+                shape(15.5f to 0.8f, 12f to 4f, 15.5f to 7.2f)
             }
             JasmineGlyph.Play -> shape(8f to 5f, 19f to 12f, 8f to 19f, closed = true)
             JasmineGlyph.Favorite, JasmineGlyph.FavoriteFilled -> {

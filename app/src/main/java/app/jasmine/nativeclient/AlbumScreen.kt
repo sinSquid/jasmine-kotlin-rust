@@ -246,7 +246,7 @@ internal fun AlbumScreen(
                         waiting = firstChapter != null && pendingChapter?.targetId == firstChapter.id,
                     ) { firstChapter?.let { chapter -> requestChapter(ChapterOpening(chapter.id) { onChapter(chapter) }) } }
                     AlbumActionIcon(
-                        JasmineGlyph.ReadContinue, "继续阅读",
+                        JasmineGlyph.Play, "继续阅读",
                         enabled && onResume != null && pendingChapter?.targetId != 0L,
                         actionColors.continueRead, waiting = pendingChapter?.targetId == 0L,
                     ) { onResume?.let { requestChapter(ChapterOpening(0L, it)) } }
@@ -263,10 +263,10 @@ internal fun AlbumScreen(
                         if (favorite) actionColors.favorite else colors.onSurfaceVariant,
                         waiting = favoriteBusy, onClick = onFavorite,
                     )
-                    AlbumDownloadIcon(JasmineGlyph.Download, "下载本书", enabled && album.chapters.isNotEmpty()) {
+                    AlbumDownloadIcon(JasmineGlyph.Download, "下载本书", enabled && album.chapters.isNotEmpty(), iconSize = 24.dp) {
                         downloadRequest = true to album.chapters
                     }
-                    AlbumDownloadIcon(JasmineGlyph.DownloadBatch, "下载所选章节", enabled && selectedChapters.isNotEmpty(), count = selectedChapters.size) {
+                    AlbumDownloadIcon(JasmineGlyph.DownloadBatch, "下载所选章节", enabled && selectedChapters.isNotEmpty(), count = selectedChapters.size, iconSize = 24.dp) {
                         downloadRequest = false to selectedChapters
                     }
                 }
@@ -446,18 +446,19 @@ private fun AlbumSearchTerms(
 }
 
 @Composable
-private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: Boolean, count: Int = 0, onClick: () -> Unit) {
+private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: Boolean, count: Int = 0,
+    iconSize: androidx.compose.ui.unit.Dp = 20.dp, onClick: () -> Unit) {
     val colors = LocalActionIconColors.current
     AlbumActionIcon(icon, description, enabled,
         if (icon == JasmineGlyph.DownloadBatch) colors.downloadBatch else colors.download,
-        count = count, onClick = onClick)
+        count = count, iconSize = iconSize, onClick = onClick)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AlbumActionIcon(
     icon: JasmineGlyph, description: String, enabled: Boolean, tint: Color,
-    waiting: Boolean = false, count: Int = 0, onClick: () -> Unit,
+    waiting: Boolean = false, count: Int = 0, iconSize: androidx.compose.ui.unit.Dp = 24.dp, onClick: () -> Unit,
 ) {
     val label = if (count > 0) "$description，已选 $count 话" else description
     TooltipBox(
@@ -471,8 +472,7 @@ private fun AlbumActionIcon(
                 JasmineLoadingDots("正在$description")
             } else {
                 BadgedBox(badge = { if (count > 0) Badge { Text(count.toString()) } }) {
-                    val size = if (icon == JasmineGlyph.ReadBeginning || icon == JasmineGlyph.ReadContinue) 24.dp else 20.dp
-                    JasmineIcon(icon, Modifier.size(size),
+                    JasmineIcon(icon, Modifier.size(iconSize),
                         color = if (enabled) tint else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
                 }
             }

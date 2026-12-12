@@ -52,7 +52,7 @@ internal fun DownloadQueue(entries: List<DownloadEntry>, close: () -> Unit,
     val retryColor = if (dark) Color(0xFFFFBA75) else Color(0xFFA04D19)
     val pauseAll = active.isNotEmpty()
     JasmineModal(onDismissRequest = close,
-        layout = ModalLayout(width = ModalSize.Fraction(.85f), height = ModalSize.Fixed(640.dp), maxHeight = null,
+        layout = ModalLayout(width = ModalSize.Fraction(.85f), height = ModalSize.Fixed(580.dp), maxHeight = null,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)),
         dismissEnabled = !busy,
         dismissLabel = "关闭下载队列",
