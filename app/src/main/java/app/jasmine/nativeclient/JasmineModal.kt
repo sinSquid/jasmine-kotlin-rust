@@ -1,5 +1,6 @@
 package app.jasmine.nativeclient
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
@@ -116,6 +117,7 @@ internal data class ModalLayout(
     val position: ModalPosition = ModalPosition.Center,
     val enterFrom: ModalDirection = position.direction,
     val viewport: ModalViewport = ModalViewport.SafeArea,
+    val keyboardOverlaysPanel: Boolean = false,
     val margins: PaddingValues = PaddingValues(0.dp),
     val contentPadding: PaddingValues = PaddingValues(0.dp),
 )
@@ -123,7 +125,7 @@ internal data class ModalLayout(
 internal data class ModalGlassStyle(
     val tint: Color? = null,
     val gradientEnd: Color? = null,
-    val fillOpacity: Float? = null,
+    val fillOpacity: Float? = 0.60f,
     val scrimOpacity: Float? = null,
     val blurRadius: Dp = 18.dp,
     val cornerRadius: Dp = 12.dp,
@@ -167,6 +169,7 @@ internal fun JasmineModal(
     dismissOnScrim: Boolean = true,
     dismissLabel: String? = null,
     draggable: Boolean = false,
+    inWindow: Boolean = false,
     onStartHide: () -> Unit = {},
     scrollBody: Boolean = false,
     contentSpacing: Dp = 0.dp,
@@ -246,30 +249,21 @@ internal fun JasmineModal(
     }
 
     val alpha by animateFloatAsState(if (transition.targetState) scrim else 0f, tween(180), label = "Modal scrim")
-    Dialog(
-        onDismissRequest = requestClose,
-        properties = DialogProperties(
-            dismissOnBackPress = dismissOnBack && dismissEnabled,
-            dismissOnClickOutside = false,
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-        SideEffect { window?.setDimAmount(0f) }
+    val body: @Composable () -> Unit = {
         Box(Modifier.fillMaxSize()) {
             val description = if (dismissLabel != null) Modifier.semantics { contentDescription = dismissLabel }
                 else Modifier.clearAndSetSemantics {}
             Box(
                 Modifier.matchParentSize().background(Color.Black.copy(alpha = alpha))
-                    .clickable(interactionSource = null, indication = null, enabled = dismissOnScrim && dismissEnabled,
-                        onClick = requestClose)
+                    .clickable(interactionSource = null, indication = null,
+                        enabled = inWindow || dismissOnScrim && dismissEnabled,
+                        onClick = { if (dismissOnScrim) requestClose() })
                     .then(description),
             )
             val insets = if (layout.viewport == ModalViewport.SafeArea) Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
                 else Modifier
             BoxWithConstraints(
-                Modifier.fillMaxSize().then(insets).imePadding().clipToBounds(),
+                Modifier.fillMaxSize().then(insets).then(if (layout.keyboardOverlaysPanel) Modifier else Modifier.imePadding()).clipToBounds(),
                 contentAlignment = layout.position.alignment,
             ) {
                 AnimatedVisibility(
@@ -288,6 +282,29 @@ internal fun JasmineModal(
                     }
                 })
             }
+        }
+    }
+    if (inWindow) {
+        BackHandler { if (dismissOnBack) requestClose() }
+        body()
+    } else {
+        Dialog(
+            onDismissRequest = requestClose,
+            properties = DialogProperties(
+                dismissOnBackPress = dismissOnBack && dismissEnabled,
+                dismissOnClickOutside = false,
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect {
+                window?.setDimAmount(0f)
+                if (layout.keyboardOverlaysPanel) {
+                    window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+                }
+            }
+            body()
         }
     }
 }

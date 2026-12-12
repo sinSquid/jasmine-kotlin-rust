@@ -99,17 +99,33 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             arrayOf((account ?: 0L).toString(), entry.query, entry.field.toString(), entry.order))
     }
 
-    suspend fun clearHistory(account: Long?) = withContext(Dispatchers.IO) {
+    internal class ClearedGroup(val group: HistoryGroup, val rows: List<ContentValues>)
+
+    suspend fun clearGroup(account: Long?, group: HistoryGroup): ClearedGroup = withContext(Dispatchers.IO) {
+        val db = writableDatabase
         val args = arrayOf((account ?: 0L).toString())
-        writableDatabase.beginTransaction()
+        db.beginTransaction()
         try {
-            writableDatabase.delete("viewed_albums", "account_id=?", args)
-            writableDatabase.delete("searches", "account_id=?", args)
-            writableDatabase.delete("reading_progress", "account_id=?", args)
-            writableDatabase.setTransactionSuccessful()
-        } finally {
-            writableDatabase.endTransaction()
-        }
+            val rows = db.query(group.table, null, "account_id=?", args, null, null, null).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(ContentValues().also {
+                        android.database.DatabaseUtils.cursorRowToContentValues(cursor, it)
+                    })
+                }
+            }
+            db.delete(group.table, "account_id=?", args)
+            db.setTransactionSuccessful()
+            ClearedGroup(group, rows)
+        } finally { db.endTransaction() }
+    }
+
+    suspend fun restoreGroup(batch: ClearedGroup) = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (row in batch.rows) db.insertWithOnConflict(batch.group.table, null, row, SQLiteDatabase.CONFLICT_IGNORE)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     suspend fun save(account: Long?, position: ReadingPosition) = withContext(Dispatchers.IO) {

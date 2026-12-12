@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -21,12 +22,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import android.text.InputFilter
+import android.util.TypedValue
+import android.view.ContextThemeWrapper
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import androidx.core.widget.doAfterTextChanged
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.heading
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -47,17 +60,21 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalView
+import kotlin.math.roundToInt
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -65,7 +82,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private val fields = listOf(0 to "关键词", 1 to "作品", 2 to "作者", 3 to "标签", 4 to "角色")
+internal val catalogSearchFields = listOf(0 to "关键词", 1 to "作品", 2 to "作者", 3 to "标签", 4 to "角色")
 
 @Composable
 private fun SearchSubmitButton(enabled: Boolean, onClick: () -> Unit) {
@@ -76,16 +93,14 @@ private fun SearchSubmitButton(enabled: Boolean, onClick: () -> Unit) {
     val start = if (dark) Color(0xFF293D54) else Color(0xFFE4EEF8)
     val end = if (dark) Color(0xFF3C3453) else Color(0xFFEDE5F7)
     val strength = if (enabled) 0.90f else 0.32f
-    val shade = if (pressed) 0.14f else 0f
     val alpha = if (enabled) 0.86f else 0.68f
     val fill = Brush.linearGradient(
         listOf(
-            lerp(lerp(colors.surface, start, strength), Color.Black, shade).copy(alpha = alpha),
-            lerp(lerp(colors.surface, end, strength), Color.Black, shade).copy(alpha = alpha),
+            lerp(colors.surface, start, strength).copy(alpha = alpha),
+            lerp(colors.surface, end, strength).copy(alpha = alpha),
         ),
     )
     val shape = RoundedCornerShape(8.dp)
-    val glint = Color.White.copy(alpha = if (!enabled) 0.14f else if (dark) 0.22f else 0.70f)
     Box(
         Modifier.padding(end = 6.dp).heightIn(min = 48.dp)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick),
@@ -93,16 +108,11 @@ private fun SearchSubmitButton(enabled: Boolean, onClick: () -> Unit) {
     ) {
         Box(
             Modifier.size(62.dp, 34.dp).clip(shape).background(fill)
-                .border(1.dp, colors.outlineVariant.copy(alpha = if (enabled) 0.78f else 0.40f), shape)
-                .drawWithCache {
-                    val inset = 6.dp.toPx()
-                    val y = 1.dp.toPx()
-                    onDrawBehind {
-                        drawLine(glint, Offset(inset, y), Offset(size.width - inset, y), strokeWidth = y)
-                    }
-                },
+                .border(1.dp, colors.outlineVariant.copy(alpha = if (enabled) 0.78f else 0.40f), shape),
             contentAlignment = Alignment.Center,
         ) {
+            if (pressed && enabled) Box(Modifier.matchParentSize().padding(1.dp)
+                .background(Color.Black.copy(alpha = 0.14f), RoundedCornerShape(7.dp)))
             Text("搜索", style = MaterialTheme.typography.labelLarge,
                 color = if (enabled) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.60f))
         }
@@ -116,48 +126,76 @@ private fun SearchInput(value: String, onValueChange: (String) -> Unit, onSubmit
     val shape = RoundedCornerShape(12.dp)
     val labelInset = with(LocalDensity.current) { MaterialTheme.typography.bodySmall.lineHeight.toDp() / 2 }
     val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedContainerColor = colors.surfaceContainerLow.copy(alpha = 0.56f),
-        unfocusedContainerColor = colors.surfaceContainerLow.copy(alpha = 0.34f),
+        focusedContainerColor = Color.Transparent,
+        unfocusedContainerColor = Color.Transparent,
         focusedBorderColor = lerp(colors.outlineVariant, colors.primary, 0.18f).copy(alpha = 0.80f),
         unfocusedBorderColor = colors.outlineVariant.copy(alpha = 0.64f),
     )
-    BasicTextField(
-        value = value,
-        onValueChange = onValueChange,
-        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}
-            .padding(top = labelInset).heightIn(min = 48.dp),
-        singleLine = true,
-        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-        cursorBrush = SolidColor(colors.primary),
-        interactionSource = interaction,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
-        decorationBox = { text ->
-            OutlinedTextFieldDefaults.DecorationBox(
-                value = value,
-                innerTextField = text,
-                enabled = true,
-                singleLine = true,
-                visualTransformation = VisualTransformation.None,
-                interactionSource = interaction,
-                label = { Text("搜作品名或标签") },
-                trailingIcon = { SearchSubmitButton(enabled = value.isNotBlank(), onClick = onSubmit) },
-                colors = fieldColors,
-                contentPadding = PaddingValues(start = 12.dp, top = 6.dp, end = 6.dp, bottom = 6.dp),
-                container = {
-                    OutlinedTextFieldDefaults.Container(
-                        enabled = true,
-                        isError = false,
-                        interactionSource = interaction,
-                        colors = fieldColors,
-                        shape = shape,
-                        focusedBorderThickness = 1.dp,
-                        unfocusedBorderThickness = 1.dp,
+    val textSizeSp = MaterialTheme.typography.bodyLarge.fontSize.value
+    val dark = colors.surface.luminance() < 0.5f
+    val change by rememberUpdatedState(onValueChange)
+    val submit by rememberUpdatedState(onSubmit)
+    Box(Modifier.fillMaxWidth().padding(top = labelInset).height(40.dp)) {
+        OutlinedTextFieldDefaults.DecorationBox(
+            value = value,
+            innerTextField = {
+                key(dark) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth().fillMaxHeight(),
+                        factory = { context ->
+                            val theme = if (dark) R.style.SearchHandlesDark else R.style.SearchHandlesLight
+                            EditText(ContextThemeWrapper(context, theme), null, 0, R.style.JasmineSearchEditor).apply {
+                                background = null
+                                setPadding(0, 0, 0, 0)
+                                setSingleLine(true)
+                                isFocusableInTouchMode = true
+                                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                                contentDescription = "搜作品名或标签"
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+                                setTextColor(colors.onSurface.toArgb())
+                                highlightColor = colors.primary.copy(alpha = if (dark) 0.26f else 0.22f).toArgb()
+                                filters = arrayOf(InputFilter.LengthFilter(200))
+                                imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                                setText(value)
+                                setSelection(length())
+                                doAfterTextChanged { change(it.toString()) }
+                                var focus: FocusInteraction.Focus? = null
+                                setOnFocusChangeListener { _, focused ->
+                                    if (focused) {
+                                        focus = FocusInteraction.Focus().also { interaction.tryEmit(it) }
+                                    } else {
+                                        focus?.let { interaction.tryEmit(FocusInteraction.Unfocus(it)) }
+                                        focus = null
+                                    }
+                                }
+                                setOnEditorActionListener { _, action, event ->
+                                    val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
+                                    if (action == EditorInfo.IME_ACTION_SEARCH || enter && event?.action == KeyEvent.ACTION_DOWN) submit()
+                                    action == EditorInfo.IME_ACTION_SEARCH || enter
+                                }
+                            }
+                        },
+                        update = { editor ->
+                            if (editor.text.toString() != value) {
+                                val cursor = editor.selectionEnd
+                                editor.setText(value)
+                                editor.setSelection(cursor.coerceIn(0, editor.length()))
+                            }
+                        },
                     )
-                },
-            )
-        },
-    )
+                }
+            },
+            enabled = true, singleLine = true, visualTransformation = VisualTransformation.None,
+            interactionSource = interaction, label = { Text("搜作品名或标签") },
+            trailingIcon = { SearchSubmitButton(enabled = value.isNotBlank(), onClick = onSubmit) },
+            colors = fieldColors,
+            contentPadding = PaddingValues(start = 12.dp, end = 6.dp),
+            container = {
+                OutlinedTextFieldDefaults.Container(true, false, interaction, colors = fieldColors, shape = shape,
+                    focusedBorderThickness = 1.dp, unfocusedBorderThickness = 1.dp)
+            },
+        )
+    }
 }
 
 @Composable
@@ -177,8 +215,8 @@ internal fun DiscoverSearch(
         onDismissRequest = onDismiss,
         visible = visible,
         layout = ModalLayout(
-            width = ModalSize.Fraction(0.90f), height = ModalSize.Fraction(0.72f),
-            maxWidth = null, maxHeight = null, viewport = ModalViewport.Window,
+            width = ModalSize.Fraction(0.90f), height = ModalSize.Fraction(0.64f),
+            maxWidth = null, maxHeight = null, viewport = ModalViewport.Window, keyboardOverlaysPanel = true,
         ),
         glass = ModalGlassStyle(fillOpacity = 0.55f),
     ) {
@@ -200,8 +238,10 @@ private fun DiscoverSearchContent(
     var input by remember(current) { mutableStateOf(current?.query.orEmpty()) }
     var field by remember(current) { mutableStateOf(current?.field ?: 0) }
     var order by remember(current) { mutableStateOf(current?.order ?: "mr") }
-    var history by remember { mutableStateOf(emptyList<SearchEntry>()) }
-    var historyError by remember { mutableStateOf(false) }
+    var history by remember(account) { mutableStateOf(emptyList<SearchEntry>()) }
+    var confirmClear by remember(account) { mutableStateOf(false) }
+    var clearing by remember(account) { mutableStateOf(false) }
+    var historyError by remember(account) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     LaunchedEffect(progress, account) {
@@ -219,17 +259,57 @@ private fun DiscoverSearchContent(
         if (query.isNotEmpty()) onSearch(CatalogQuery.Search(query, field, order))
     }
 
+    if (confirmClear) JasmineModal(
+        onDismissRequest = { confirmClear = false },
+        dismissEnabled = !clearing,
+        layout = ModalLayout(width = ModalSize.Fraction(0.80f), height = ModalSize.Fixed(196.dp),
+            maxWidth = null, maxHeight = null, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)),
+        glass = ModalGlassStyle(fillOpacity = 0.80f),
+        scrollBody = true,
+        header = { JasmineDialogTitle("清空搜索历史？") },
+        content = { Text("将删除当前账号的全部搜索记录。") },
+        footer = { dismiss ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = dismiss, enabled = !clearing, colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant)) { Text("取消") }
+                TextButton(enabled = !clearing, colors = ButtonDefaults.textButtonColors(contentColor = colors.error), onClick = {
+                    if (!clearing) {
+                        clearing = true
+                        scope.launch {
+                            try {
+                                progress.clearSearches(account)
+                                history = emptyList()
+                                historyError = false
+                            } catch (canceled: CancellationException) {
+                                throw canceled
+                            } catch (_: Exception) {
+                                historyError = true
+                            } finally {
+                                clearing = false
+                                confirmClear = false
+                            }
+                        }
+                    }
+                }) { JasmineActionLabel("清空", clearing, "正在清空搜索历史") }
+            }
+        },
+    )
+
     Column(Modifier.padding(start = jasmineGutter, top = 16.dp, end = jasmineGutter)) {
         SearchInput(input, { input = it.take(200) }, ::submit)
-        Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            JasmineSelect(fields, field, plain = true) { field = it }
+        Row(Modifier.height(40.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            JasmineSelect(catalogSearchFields, field, plain = true) { field = it }
             JasmineSelect(catalogOrders, order, plain = true) { order = it }
         }
-        BoxWithConstraints(Modifier.weight(1f).padding(top = 8.dp)) {
+        val view = LocalView.current
+        var spaceBelow by remember { mutableIntStateOf(0) }
+        BoxWithConstraints(Modifier.weight(1f).padding(top = 8.dp).onGloballyPositioned { coordinates ->
+            spaceBelow = (view.rootView.height - coordinates.positionInWindow().y.roundToInt() - coordinates.size.height).coerceAtLeast(0)
+        }) {
             val density = LocalDensity.current
+            val keyboardOverlap = with(density) { (WindowInsets.ime.getBottom(this) - spaceBelow).coerceAtLeast(0).toDp() }
             var headingHeight by remember { mutableIntStateOf(0) }
             val blocksHeight = (maxHeight - with(density) { headingHeight.toDp() } - 16.dp).coerceAtLeast(48.dp)
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp + keyboardOverlap)) {
                 Column(
                     Modifier.onSizeChanged { headingHeight = it.height }.padding(bottom = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -238,32 +318,17 @@ private fun DiscoverSearchContent(
                         HorizontalDivider(color = colors.outlineVariant)
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("搜索历史", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                            if (history.isNotEmpty()) TextButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        progress.clearSearches(account)
-                                        history = emptyList()
-                                        historyError = false
-                                    } catch (canceled: CancellationException) {
-                                        throw canceled
-                                    } catch (_: Exception) {
-                                        historyError = true
-                                    }
-                                }
-                            }) { Text("清空") }
+                            if (history.isNotEmpty()) ShelfIconButton(JasmineGlyph.Trash, "清空搜索历史",
+                                tint = LocalActionIconColors.current.delete) { confirmClear = true }
                         }
                         if (historyError) Text("搜索历史无法读取或清空", color = colors.error)
-                        if (history.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for (entry in history) AssistChip(
-                                onClick = { onSearch(CatalogQuery.Search(entry.query, entry.field, entry.order)) },
-                                shape = RoundedCornerShape(8.dp),
-                                colors = AssistChipDefaults.assistChipColors(containerColor = colors.surfaceContainerLow),
-                                border = null,
-                                label = { Text(entry.query, maxLines = 1) },
-                            )
+                        if (history.isNotEmpty()) SearchTermRow {
+                            for (entry in history) SearchTerm(entry.query) {
+                                onSearch(CatalogQuery.Search(entry.query, entry.field, entry.order))
+                            }
                         }
                     }
-                    HorizontalDivider(color = colors.outlineVariant)
+                    if (history.isNotEmpty() || historyError) HorizontalDivider(color = colors.outlineVariant)
                 }
                 SearchBlocks(directory, directoryFailed, directoryLoading, blocksHeight, onRetryDirectory) { tag ->
                     onSearch(CatalogQuery.Search(tag, field = 0, order = order))
@@ -293,24 +358,14 @@ private fun SearchBlocks(
             }
         }
     } else {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for ((group, tags) in groups) {
-                Column {
-                    Text(group, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        for (tag in tags) {
-                            Text(
-                                tag,
-                                Modifier.heightIn(min = 36.dp)
-                                    .clickable(interactionSource = null, indication = null, role = Role.Button) { onTag(tag) }
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
-                                    .wrapContentHeight(),
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+        Column {
+            groups.forEachIndexed { index, (group, tags) ->
+                if (index > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp),
+                    color = colors.outlineVariant.copy(alpha = 0.65f))
+                Text(group, Modifier.semantics { heading() }, color = colors.onSurface,
+                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                SearchTermRow(rowGap = 2.dp) {
+                    for (tag in tags) SearchTerm(tag) { onTag(tag) }
                 }
             }
             if (failed || loading) {
@@ -323,6 +378,20 @@ private fun SearchBlocks(
     }
 }
 
+
+@Composable
+private fun SearchTermRow(rowGap: Dp = 8.dp, content: @Composable () -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(rowGap)) {
+        content()
+    }
+}
+
+@Composable
+private fun SearchTerm(label: String, onClick: () -> Unit) {
+    Text(label, Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp)
+        .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onClick)
+        .wrapContentHeight(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+}
 
 @Composable
 private fun SearchTagSkeleton(modifier: Modifier) {

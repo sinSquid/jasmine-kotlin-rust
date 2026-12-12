@@ -29,6 +29,10 @@ internal class PrivatePreferences(context: Context) {
     suspend fun save(name: String, value: String?) = saveAll(name to value)
 
     suspend fun saveAll(vararg entries: Pair<String, String?>) = withContext(Dispatchers.IO) {
+        writeEntries(*entries)
+    }
+
+    fun writeEntries(vararg entries: Pair<String, String?>) {
         val edit = preferences.edit()
         for ((name, value) in entries) {
             if (value == null) {

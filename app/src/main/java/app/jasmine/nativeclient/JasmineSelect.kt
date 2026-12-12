@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -81,17 +81,18 @@ internal fun <T> JasmineSelect(
         if (anchor != null) {
             anchor(label, canOpen, open)
         } else if (plain) {
-            Text(
-                label,
-                Modifier.heightIn(min = 48.dp)
+            Row(
+                Modifier.heightIn(min = 40.dp)
                     .clickable(interactionSource = null, indication = null, enabled = canOpen, role = Role.Button, onClick = open)
-                    .padding(horizontal = 12.dp)
-                    .wrapContentHeight(),
-                color = colors.onSurfaceVariant.copy(alpha = if (canOpen) 1f else 0.60f),
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(label, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                JasmineIcon(JasmineGlyph.Next, Modifier.size(12.dp).rotate(if (expanded ?: localExpanded) -90f else 90f),
+                    color = colors.onSurfaceVariant.copy(alpha = 0.68f))
+            }
         } else {
             TextButton(onClick = open, enabled = canOpen) {
                 Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)

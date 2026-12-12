@@ -18,10 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -110,7 +109,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         buildList {
             while (cursor.moveToNext()) {
                 add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
-                    cursor.getString(3), cursor.getInt(4), cursor.getString(5), cursor.getInt(6)))
+                    cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6)))
             }
         }
     }
@@ -313,8 +312,43 @@ class BookDownloadWorker(context: Context, parameters: WorkerParameters) : Corou
     }
 }
 
+internal object DownloadConcurrency {
+    val options = listOf(2, 4, 6, 8)
+    private const val key = "download_concurrency"
+    private val settingsLock = Mutex()
+    private data class Slots(val limit: Int = 0, val active: Int = 0)
+    private val slots = MutableStateFlow(Slots())
+
+    suspend fun load(preferences: PrivatePreferences): Int = settingsLock.withLock {
+        if (slots.value.limit == 0) {
+            val saved = preferences.load(key)?.toIntOrNull()?.takeIf { it in options } ?: 2
+            slots.update { it.copy(limit = saved) }
+        }
+        slots.value.limit
+    }
+
+    suspend fun save(preferences: PrivatePreferences, limit: Int) = settingsLock.withLock {
+        require(limit in options)
+        preferences.save(key, limit.toString())
+        slots.update { it.copy(limit = limit) }
+    }
+
+    suspend fun <T> withSlot(preferences: PrivatePreferences, action: suspend () -> T): T {
+        load(preferences)
+        while (true) {
+            val available = slots.first { it.active < it.limit }
+            if (slots.compareAndSet(available, available.copy(active = available.active + 1))) break
+        }
+        return try {
+            action()
+        } finally {
+            slots.update { it.copy(active = it.active - 1) }
+        }
+    }
+}
+
 class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
-    override suspend fun doWork(): Result = slots.withPermit {
+    override suspend fun doWork(): Result = DownloadConcurrency.withSlot(PrivatePreferences(applicationContext)) {
         withContext(Dispatchers.IO) {
             val account = inputData.getLong("account", -1)
             val album = inputData.getLong("album", 0)
@@ -327,8 +361,10 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                     try {
                         val preferences = PrivatePreferences(applicationContext)
                         val settings = NetworkSettings.decode(preferences.load(NetworkSettings.key))
-                        val session = AccountSession.decode(preferences.load(AccountSession.key)).takeIf { account != 0L }
+                        val session = SessionVault.load(preferences).takeIf { account != 0L }
                         if ((session?.uid ?: 0L) != account ||
+                            (session != null && session.payload.optString("origin").trimEnd('/') !=
+                                (inputData.getString("fixtureApi") ?: settings.origin(NetworkRoute.Api)).trimEnd('/')) ||
                             settings.origin(NetworkRoute.Api) != NetworkSettings.apiOrigin(inputData.getString("api"))
                         ) {
                             store.state(key, "account")
@@ -364,7 +400,4 @@ class ChapterDownloadWorker(context: Context, parameters: WorkerParameters) : Co
         }
     }
 
-    private companion object {
-        val slots = Semaphore(2)
-    }
 }

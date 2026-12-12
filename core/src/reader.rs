@@ -3,7 +3,9 @@ use aes::cipher::{BlockDecrypt, KeyInit};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::cookie::{CookieStore, Jar};
+use reqwest::cookie::CookieStore;
+pub(crate) mod session_jar;
+use session_jar::{Archive, SessionJar};
 use reqwest::redirect::Policy;
 use reqwest::{Proxy, Url};
 use serde::{Deserialize, Serialize};
@@ -162,6 +164,8 @@ pub struct AccountSession {
     pub username: String,
     pub origin: String,
     pub cookies: String,
+    #[serde(default)]
+    pub cookie_jar: Option<Archive>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,7 +208,7 @@ pub struct ReaderClient {
     api_origin: Url,
     image_origin: Url,
     session_ready: Mutex<bool>,
-    jar: Arc<Jar>,
+    jar: Arc<SessionJar>,
     authenticated: bool,
     account_id: Option<u64>,
 }
@@ -225,26 +229,20 @@ impl ReaderClient {
         session: Option<&AccountSession>,
     ) -> Result<Self, ReaderError> {
         let api_origin = origin(api_origin)?;
-        let jar = Arc::new(Jar::default());
-        let authenticated = session.is_some_and(|item| {
-            item.uid > 0
-                && item.origin == api_origin.as_str()
-                && item.cookies.split(';').any(|cookie| {
-                    cookie
-                        .trim()
-                        .strip_prefix("AVS=")
-                        .is_some_and(|token| !token.is_empty())
-                })
-        });
-        if let Some(session) = session.filter(|_| authenticated) {
-            for cookie in session.cookies.split(';').map(str::trim) {
-                jar.add_cookie_str(cookie, &api_origin);
-            }
+        let bound = session.filter(|s| s.uid > 0 && s.origin == api_origin.as_str());
+        let jar = Arc::new(SessionJar::new(session.map(|_| api_origin.clone()), bound.and_then(|s| s.cookie_jar.as_ref()))?);
+        if let Some(s) = bound.filter(|s| s.cookie_jar.is_none()) {
+            for cookie in s.cookies.split(';').map(str::trim) { jar.add_cookie_str(cookie, &api_origin); }
         }
+        let authenticated = bound.is_some() && jar.cookies(&api_origin).is_some_and(|h|
+            h.to_str().unwrap_or("").split(';').any(|c| c.trim().strip_prefix("AVS=").is_some_and(|v| !v.is_empty())));
+        let bound_origin = session.map(|_| api_origin.origin());
         let mut builder = Client::builder()
             .no_proxy()
-            .cookie_provider(Arc::clone(&jar))
-            .redirect(Policy::custom(|attempt| {
+            .redirect(Policy::custom(move |attempt| {
+                if attempt.previous().first().is_some_and(|url| Some(url.origin()) == bound_origin) {
+                    return attempt.stop();
+                }
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
                 } else if attempt.previous().first().is_some_and(|source| source.origin() == attempt.url().origin()) {
@@ -259,6 +257,7 @@ impl ReaderClient {
                 "Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) ",
                 "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36",
             ));
+        if session.is_none() { builder = builder.cookie_provider(Arc::clone(&jar)); }
         if let Some(proxy) = proxy {
             builder = builder.proxy(Proxy::all(proxy).map_err(|_| ReaderError::Configuration)?);
         }
@@ -322,14 +321,14 @@ impl ReaderClient {
                 ("submit_login", ""),
             ])
             .send()?;
+        let web_jar = SessionJar::new(None, None)?;
+        web_jar.set_cookies(&mut response.headers().get_all(reqwest::header::SET_COOKIE).iter(), response.url());
         let value: Value = serde_json::from_slice(&read_discussion_body(response)?)
             .map_err(|_| ReaderError::Authentication)?;
         if value.get("status").and_then(Value::as_i64) != Some(1) {
             return Err(ReaderError::Authentication);
         }
-        let cookies = self
-            .jar
-            .cookies(&site)
+        let cookies = web_jar.cookies(&site).or_else(|| (!self.authenticated).then(|| self.jar.cookies(&site)).flatten())
             .and_then(|header| header.to_str().ok().map(str::to_owned))
             .filter(|header| {
                 header
@@ -494,7 +493,9 @@ impl ReaderClient {
             .chain(std::iter::once(token.as_str()))
             .collect::<Vec<_>>()
             .join("; ");
+        if !previous.split(';').any(|c| c.trim() == token) { self.jar.add_cookie_str(&token, &self.api_origin); }
         Ok(AccountSession {
+            cookie_jar: Some(self.jar.archive(&self.api_origin)),
             uid,
             username: result.username,
             origin: self.api_origin.to_string(),
@@ -506,8 +507,13 @@ impl ReaderClient {
         if !self.authenticated {
             return Err(ReaderError::Authentication);
         }
-        self.read_api("favorite", &[("page", "1"), ("folder_id", "0"), ("o", "mr")])
-            .map(|_| ())
+        self.read_api("favorite", &[("page", "1"), ("folder_id", "0"), ("o", "mr")])?;
+        let current = self.jar.request_header(&self.api_origin);
+        if !current.as_ref().and_then(|h| h.to_str().ok()).is_some_and(|cookies|
+            cookies.split(';').any(|c| c.trim().strip_prefix("AVS=").is_some_and(|v| !v.is_empty()))) {
+            return Err(ReaderError::Authentication);
+        }
+        Ok(())
     }
 
     pub fn toggle_favorite(&self, album_id: u64) -> Result<bool, ReaderError> {
@@ -745,10 +751,7 @@ impl ReaderClient {
             .join(&format!("media/{kind}/{name}"))
             .map_err(|_| ReaderError::Configuration)?;
         let bytes = read_body(
-            self.http
-                .get(url)
-                .header("Referer", self.api_origin.as_str())
-                .send()?,
+            self.send_bound(self.http.get(url).header("Referer", self.api_origin.as_str()))?,
             4 * 1024 * 1024,
         )?;
         checked_dimensions(ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?)?;
@@ -835,13 +838,10 @@ impl ReaderClient {
         url.path_segments_mut()
             .map_err(|_| ReaderError::Configuration)?
             .extend(["media", "photos", &chapter_id, name]);
-        let response = self
-            .http
-            .get(url)
+        let response = self.send_bound(self.http.get(url)
             .header("Accept", "image/*")
             .header("Referer", self.api_origin.as_str())
-            .header("X-Requested-With", "com.JMComic3.app")
-            .send()?;
+            .header("X-Requested-With", "com.JMComic3.app"))?;
         let bytes = read_body(response, IMAGE_RESPONSE_LIMIT)?;
         let stem = name.rsplit_once('.').ok_or(ReaderError::Chapter)?.0;
         let strips = strip_count(chapter.scramble_id, chapter.chapter_id, stem);
@@ -883,7 +883,39 @@ impl ReaderClient {
             .map_err(|_| ReaderError::Configuration)?;
         let (request, timestamp) = self.signed_request(url, content, form)?;
         let request = request.query(query);
-        Ok((measure_http(|| request.send())?, timestamp))
+        let response = measure_http(|| self.send_bound(request))?;
+        Ok((response, timestamp))
+    }
+
+    fn send_bound(&self, builder: RequestBuilder) -> Result<Response, ReaderError> {
+        let mut request = builder.build()?;
+        if !self.authenticated || request.url().origin() != self.api_origin.origin() {
+            return Ok(self.http.execute(request)?);
+        }
+        // Handle same-origin redirects here so intermediate Set-Cookie headers count, too.
+        for _ in 0..=5 {
+            if let Some(header) = self.jar.request_header(request.url()) {
+                request.headers_mut().insert(reqwest::header::COOKIE, header);
+            } else {
+                request.headers_mut().remove(reqwest::header::COOKIE);
+            }
+            let response = self.http.execute(request.try_clone().ok_or(ReaderError::Configuration)?)?;
+            self.jar.capture(&response);
+            let code = response.status().as_u16();
+            if !matches!(code, 301 | 302 | 303 | 307 | 308) { return Ok(response) }
+            let Some(next) = response.headers().get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok()).and_then(|v| response.url().join(v).ok())
+                .filter(|u| u.origin() == self.api_origin.origin() && u.username().is_empty() && u.password().is_none())
+            else { return Ok(response) };
+            if matches!(code, 301..=303) && request.method() == reqwest::Method::POST {
+                *request.method_mut() = reqwest::Method::GET;
+                *request.body_mut() = None;
+                request.headers_mut().remove(reqwest::header::CONTENT_TYPE);
+                request.headers_mut().remove(reqwest::header::CONTENT_LENGTH);
+            }
+            *request.url_mut() = next;
+        }
+        Err(ReaderError::Response)
     }
 
     fn signed_request(
@@ -1339,6 +1371,7 @@ mod tests {
     #[test]
     fn stored_session_is_only_restored_on_its_original_api_origin() {
         let session = AccountSession {
+            cookie_jar: None,
             uid: 1,
             username: "fixture".to_owned(),
             origin: "https://api.example.invalid/".to_owned(),
@@ -1391,6 +1424,7 @@ mod tests {
                         Err(error) => panic!("fixture: {error}"),
                     }
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -1433,6 +1467,7 @@ mod tests {
             }
         });
         let session = AccountSession {
+            cookie_jar: None,
             uid: 1,
             username: "fixture".into(),
             origin: origin.clone(),
@@ -1512,6 +1547,7 @@ mod tests {
                         Err(error) => panic!("fixture: {error}"),
                     }
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
@@ -1571,6 +1607,7 @@ mod tests {
             }
         });
         let session = AccountSession {
+            cookie_jar: None,
             uid: 1,
             username: "test".into(),
             origin: origin.clone(),
@@ -1750,6 +1787,7 @@ mod tests {
                         Err(error) => panic!("fixture server: {error}"),
                     }
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

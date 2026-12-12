@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -130,11 +131,18 @@ internal fun Discussion(
             if (rows.isNotEmpty()) add(rows.subList(start, rows.size))
         }
     }
-    Column(Modifier.fillMaxHeight()) {
+    DetailPagedLayout(pagination = {
+        DetailPagination(page, maxOf(page, totalPages), enabled = !loading && !sending, onPage = { target ->
+            onPage(target)
+            if (listState.firstVisibleItemIndex > tabsIndex) {
+                scope.launch { listState.scrollToItem(tabsIndex) }
+            }
+        })
+    }) { footerHeight ->
         LazyColumn(
             state = listState,
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 14.dp, top = 8.dp),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = footerHeight + 14.dp, top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             overview()
@@ -188,12 +196,6 @@ internal fun Discussion(
                 }
             }
         }
-        DetailPagination(page, maxOf(page, totalPages), enabled = !loading && !sending, onPage = { target ->
-            onPage(target)
-            if (listState.firstVisibleItemIndex > tabsIndex) {
-                scope.launch { listState.scrollToItem(tabsIndex) }
-            }
-        })
     }
     if (login) {
         val close = { login = false; password = "" }

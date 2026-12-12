@@ -61,6 +61,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.graphicsLayer
@@ -215,8 +216,43 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
         return null
     }
 
+    private data class SavedBrowse(val query: CatalogQuery.Browse, val items: List<CatalogItem>,
+        val page: Int, val received: Long, val hasMore: Boolean, val failed: Boolean,
+        val cooldown: Long, val index: Int, val offset: Int)
+    private var savedBrowse: SavedBrowse? = null
+
+    fun exitSearch() {
+        val saved = savedBrowse
+        if (saved == null || saved.query != browseQuery || saved.items.isEmpty()) {
+            submit(browseQuery)
+            return
+        }
+        generation++
+        job?.cancel()
+        gateway.releaseCovers(gateway.returnedCovers(this))
+        query = saved.query
+        loadedItems.clear()
+        loadedItems.addAll(saved.items)
+        loadedIds.clear()
+        saved.items.mapTo(loadedIds) { it.id }
+        page = saved.page
+        received = saved.received
+        hasMore = saved.hasMore
+        failed = saved.failed
+        loading = false
+        loginRequired = false
+        nextScrollFetchAt = saved.cooldown
+        gridState.requestScrollToItem(saved.index, saved.offset)
+        savedBrowse = null
+    }
+
     fun submit(filter: CatalogQuery) {
         if (filter is CatalogQuery.Browse && filter == query && loading && page == 1) return
+        val prior = query
+        if (prior is CatalogQuery.Browse && filter is CatalogQuery.Search) {
+            savedBrowse = SavedBrowse(prior, loadedItems.toList(), page, received, hasMore, failed,
+                nextScrollFetchAt, gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
+        } else if (filter is CatalogQuery.Browse) savedBrowse = null
         gateway.releaseCovers(gateway.returnedCovers(this))
         generation++
         job?.cancel()
@@ -407,7 +443,11 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                 state.submit(favorites.copy(folder = it))
             }
         } else if (search != null) {
-            TextButton(onClick = { state.submit(browse) }) { Text("清除搜索 · ${search.query}") }
+            Row(Modifier.fillMaxWidth().padding(start = jasmineGutter, end = jasmineGutter - 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(search.query, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                ShelfIconButton(JasmineGlyph.Close, "清除当前搜索", onClick = state::exitSearch)
+            }
         } else {
             Row(
                 Modifier.fillMaxWidth().height(40.dp).padding(horizontal = jasmineGutter - 6.dp),
@@ -440,7 +480,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
         var headerHeight by remember { mutableIntStateOf(0) }
         val topPadding = statusBarInset + with(LocalDensity.current) { headerHeight.toDp() }
         val scrollingUnderHeader = state.gridState.canScrollBackward
-        val capture = if (scrollingUnderHeader) discoverHeaderBackdrop(topPadding) else Modifier
+        val capture = if (scrollingUnderHeader) topBarBackdrop(topPadding) else Modifier
         Box(layout.fillMaxSize()) {
             CatalogGrid(
                 state, gateway, canOpen, columns = 4, autoLoad = true,
@@ -518,13 +558,20 @@ private fun FavoriteFolderTabs(options: List<Pair<Long, String>>, selected: Long
 }
 
 @Composable
-private fun discoverHeaderBackdrop(headerHeight: Dp): Modifier {
+internal fun topBarBackdrop(headerHeight: Dp, bottomCorner: Dp = 0.dp): Modifier {
     if (!canBlurBackdrop || headerHeight <= 0.dp) return Modifier
     val content = rememberGraphicsLayer()
     val backdrop = rememberGraphicsLayer()
     val background = MaterialTheme.colorScheme.background
     return Modifier.drawWithCache {
         val clipBottom = headerHeight.toPx().coerceAtMost(size.height)
+        val clip = androidx.compose.ui.graphics.Path().apply {
+            val corner = CornerRadius(bottomCorner.toPx())
+            addRoundRect(androidx.compose.ui.geometry.RoundRect(
+                androidx.compose.ui.geometry.Rect(0f, 0f, size.width, clipBottom),
+                bottomLeft = corner, bottomRight = corner,
+            ))
+        }
         val sampleSize = IntSize(size.width.toInt(), minOf(size.height.toInt(), clipBottom.toInt() + 36.dp.roundToPx()))
         val radius = 14.dp.toPx()
         backdrop.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
@@ -538,7 +585,7 @@ private fun discoverHeaderBackdrop(headerHeight: Dp): Modifier {
                 }
                 drawLayer(content)
                 backdrop.record(size = sampleSize) { drawLayer(content) }
-                clipRect(bottom = clipBottom) { drawLayer(backdrop) }
+                clipPath(clip) { drawLayer(backdrop) }
             }
         }
     }
@@ -621,7 +668,7 @@ internal fun CatalogGrid(
                         gateway.retainCovers(state, visibleCovers)
                     }
                 },
-                shape = RoundedCornerShape(9.dp),
+                shape = RoundedCornerShape(CoverFormat.Grid.radius),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background),
             ) {
                 BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(0.79f)) {
@@ -686,7 +733,7 @@ internal fun CatalogGridSkeleton(
                 if (y >= size.height) break
                 for (column in 0 until columns) {
                     val x = column * (coverWidth + gap)
-                    drawRoundRect(brush, Offset(x, y), Size(coverWidth, coverHeight), CornerRadius(9.dp.toPx()))
+                    drawRoundRect(brush, Offset(x, y), Size(coverWidth, coverHeight), CornerRadius(CoverFormat.Grid.radius.toPx()))
                     drawRoundRect(brush, Offset(x, y + titleTop), Size(coverWidth * 0.64f, 8.dp.toPx()), CornerRadius(4.dp.toPx()))
                 }
             }

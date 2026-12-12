@@ -40,12 +40,17 @@ import org.json.JSONObject
 internal enum class LoginStatus(val label: String) {
     SignedOut("登录账号"),
     Checking("账号状态"),
+    OtherRoute("当前线路需要登录"),
     Authenticated("已登录"),
     Expired("登录已失效"),
     Unverified("登录状态待验证"),
 }
 
-internal class AccountSession private constructor(val uid: Long, val username: String, val payload: JSONObject) {
+internal class AccountSession private constructor(val uid: Long, val username: String, @Volatile var payload: JSONObject) {
+    internal val validationLock = Any()
+    internal var checkedRevision = -1L
+    internal var checkedThrough = 0L
+    internal var checkedFailure: ApiFailure? = null
     fun encode(): String = payload.toString()
 
     companion object {
@@ -56,7 +61,7 @@ internal class AccountSession private constructor(val uid: Long, val username: S
                 val json = JSONObject(it)
                 val uid = json.getLong("uid")
                 val username = json.getString("username")
-                if (uid <= 0 || username.isBlank() || json.getString("cookies").isBlank()) null
+                if (uid <= 0 || username.isBlank() || (json.optJSONObject("cookie_jar") == null && json.optString("cookies").isBlank())) null
                 else AccountSession(uid, username, json)
             }.getOrNull()
         }

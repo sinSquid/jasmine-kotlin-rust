@@ -1,5 +1,6 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -17,10 +18,10 @@ internal data class ReaderPreload(val previous: Int = 0, val next: Int = 0) {
     // Preserve existing values for the first and second settings respectively.
     fun encode(): String = JSONObject().put("ahead", previous).put("behind", next).toString()
 
-    fun pagesAround(visible: IntRange, pageCount: Int): List<Int> {
+    fun pagesAround(visible: IntRange, pageCount: Int, forward: Boolean = true): List<Int> {
         val earlier = (visible.first - 1) downTo maxOf(0, visible.first - previous)
         val later = (visible.last + 1)..minOf(visible.last + next, pageCount - 1)
-        return earlier.toList() + later
+        return if (forward) later.toList() + earlier else earlier.toList() + later
     }
 
     companion object {
@@ -38,23 +39,18 @@ internal data class ReaderPreload(val previous: Int = 0, val next: Int = 0) {
     }
 }
 
-@Composable
-internal fun ReaderPreloadSettings(preload: ReaderPreload, enabled: Boolean, onChange: (ReaderPreload) -> Unit) {
-    SettingsGroup("图片预加载") {
-        PreloadSelect("prev(上)", ReaderPreload.previousOptions, preload.previous, enabled) {
-            if (it != preload.previous) onChange(preload.copy(previous = it))
-        }
-        PreloadSelect("next(下)", ReaderPreload.nextOptions, preload.next, enabled) {
-            if (it != preload.next) onChange(preload.copy(next = it))
-        }
-    }
-}
+internal enum class NumberSetting { Previous, Next, Downloads }
 
 @Composable
-private fun PreloadSelect(label: String, options: List<Int>, selected: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+internal fun SettingsNumberSelect(label: String, options: List<Int>, selected: Int, enabled: Boolean,
+    unit: String, saving: Boolean, onSelect: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 12.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-        JasmineSelect(options.map { it to if (it == 0) "0 张（关闭）" else "$it 张" },
-            selected, enabled = enabled, spacing = JasmineSelectSpacing.Compact, onSelect = onSelect)
+        if (saving) JasmineLoadingLine("正在保存$label")
+        JasmineSelect(options.map { it to if (it == 0) "关闭" else "$it $unit" },
+            selected, plain = true, enabled = enabled && !saving, spacing = JasmineSelectSpacing.Compact) {
+            if (it != selected) onSelect(it)
+        }
     }
 }

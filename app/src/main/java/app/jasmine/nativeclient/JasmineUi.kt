@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.drawLayer
@@ -157,6 +158,18 @@ private val jasmineTypography = Typography().let { type ->
     )
 }
 
+internal data class ActionIconColors(val delete: Color, val read: Color, val download: Color, val favorite: Color)
+
+private val lightActionIcons = ActionIconColors(
+    delete = Color(0xFFA45E60), read = Color(0xFF4E7464),
+    download = Color(0xFF567298), favorite = Color(0xFF9A6379),
+)
+private val darkActionIcons = ActionIconColors(
+    delete = Color(0xFFFFADB2), read = Color(0xFF8AD7B4),
+    download = Color(0xFFAAC7FF), favorite = Color(0xFFF6A8CA),
+)
+internal val LocalActionIconColors = staticCompositionLocalOf { lightActionIcons }
+
 private val LocalBookCoverPlaceholder = staticCompositionLocalOf<Lazy<ImageBitmap>> {
     error("BookCover requires JasmineTheme")
 }
@@ -172,6 +185,7 @@ internal fun JasmineTheme(dark: Boolean, content: @Composable () -> Unit) {
         lazy(LazyThreadSafetyMode.NONE) { ImageBitmap.imageResource(resources, R.drawable.cover_placeholder_dark) }
     }
     CompositionLocalProvider(
+        LocalActionIconColors provides if (dark) darkActionIcons else lightActionIcons,
         LocalBookCoverPlaceholder provides if (dark) darkCover else lightCover,
         LocalJasmineModalBackdrop provides modalBackdrop,
     ) {
@@ -208,7 +222,7 @@ internal fun JasmineGlass(
     val center = fillOpacity ?: if (dialog && dark) 0.88f else 0.90f
     val edge = if (dialog && fillOpacity == null) 0.75f else center
     val highlight = if (dark) colors.outlineVariant else Color.White
-    val drawGlass = dialog || canBlurBackdrop || gradientEnd != null
+    val drawGlass = dialog || canBlurBackdrop || gradientEnd != null || fillOpacity != null
     Surface(
         modifier = modifier,
         shape = shape,
@@ -266,6 +280,7 @@ internal fun JasmineLoadingOverlay() {
 }
 
 internal enum class JasmineGlyph {
+    Clock, Lock, Warning, ClearGroup,
     Discover, Library, History, Settings, Search, Book, Back, Next, Play, Account, Network, CheckIn, Close,
     Favorite, FavoriteFilled, Download, DownloadBatch, ChapterList, Info,
     FolderManage, FolderAdd, Edit, Trash, BookTrash, ReadOffline,
@@ -334,6 +349,26 @@ internal fun JasmineIcon(glyph: JasmineGlyph, modifier: Modifier = Modifier, col
                     close()
                 }
                 drawPath(star, color, style = stroke)
+            }
+            JasmineGlyph.ClearGroup -> {
+                shape(3f to 15f, 3f to 3f, 15f to 3f)
+                shape(10f to 19f, 6f to 19f, 6f to 6f, 18f to 6f, 18f to 9f)
+                shape(11f to 13f, 22f to 13f)
+                shape(13f to 13f, 14f to 21f, 20f to 21f, 21f to 13f)
+                shape(15f to 13f, 15f to 11f, 18f to 11f, 18f to 13f)
+            }
+            JasmineGlyph.Clock -> {
+                drawCircle(color, 8f * scale, point(12f, 12f), style = stroke)
+                shape(12f to 7f, 12f to 12f, 15f to 14f)
+            }
+            JasmineGlyph.Lock -> {
+                box(5f, 10f, 14f, 11f)
+                drawArc(color, 180f, 180f, false, point(8f, 4f), Size(8f * scale, 12f * scale), style = stroke)
+            }
+            JasmineGlyph.Warning -> {
+                shape(12f to 3f, 22f to 20f, 2f to 20f, 12f to 3f)
+                shape(12f to 9f, 12f to 13f)
+                drawCircle(color, scale, point(12f, 16f))
             }
             JasmineGlyph.Refresh -> {
                 drawArc(color, -65f, 270f, false, point(4.5f, 4.5f), Size(15f * scale, 15f * scale), style = stroke)
@@ -534,6 +569,17 @@ internal fun MainNavigation(
                             .selectable(active, interaction, indication = null, enabled = enabled, role = Role.Tab) { onSelect(tab) },
                         contentAlignment = Alignment.Center,
                     ) {
+                        if (active) {
+                            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth(0.70f).height(6.dp).clipToBounds().drawWithCache {
+                                val center = Offset(size.width / 2f, size.height)
+                                val radius = center.x.coerceAtLeast(1f)
+                                val tint = Brush.radialGradient(listOf(tabColor.copy(alpha = 0.65f), tabColor.copy(alpha = 0f)),
+                                    center = center, radius = radius)
+                                onDrawBehind {
+                                    scale(1f, size.height / radius, center) { drawCircle(tint, radius, center) }
+                                }
+                            })
+                        }
                         if (activeWave?.tab == tab) {
                             NavigationWaterRipple(
                                 modifier = Modifier.matchParentSize(),
@@ -775,8 +821,8 @@ internal fun DiscoverSearchButton(onSearch: () -> Unit) {
             sweep.animateTo(1f, tween(250))
         }
     }
-    val edge = remember { Brush.linearGradient(listOf(Color(0xFFABA1FF), Color(0xFF65D5C9))) }
-    val fill = remember { Brush.linearGradient(listOf(Color(0xFF3B3675), Color(0xFF243853))) }
+    val edge = remember { Brush.linearGradient(listOf(Color(0xFFC9C5EC), Color(0xFFB1D9D2))) }
+    val fill = remember { Brush.linearGradient(listOf(Color(0xFFF0EDFF), Color(0xFFDDF3ED))) }
     Box(
         Modifier.size(48.dp).clip(shape).semantics(mergeDescendants = true) { contentDescription = "搜索" }
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onSearch),
@@ -804,13 +850,13 @@ internal fun DiscoverSearchButton(onSearch: () -> Unit) {
                             segment.reset()
                             measure.getSegment(start, minOf(end, measure.length), segment)
                             if (end > measure.length) measure.getSegment(0f, end - measure.length, segment)
-                            drawPath(segment, Color(0xFFDBFFF7), alpha = 1f - progress, style = glow)
+                            drawPath(segment, Color(0xFF62AAA0), alpha = 1f - progress, style = glow)
                         }
                     }
                 },
             contentAlignment = Alignment.Center,
         ) {
-            JasmineIcon(JasmineGlyph.Search, Modifier.size(20.dp), color = Color(0xFFF4F3FF))
+            JasmineIcon(JasmineGlyph.Search, Modifier.size(20.dp), color = Color(0xFF34476B))
         }
     }
 }
@@ -822,10 +868,14 @@ internal fun BackIcon(onBack: () -> Unit) {
     }
 }
 
+internal enum class CoverFormat(val width: Dp, val height: Dp, val radius: Dp) {
+    Grid(Dp.Unspecified, Dp.Unspecified, 6.dp), Detail(83.dp, 117.dp, 6.dp), Small(40.dp, 51.dp, 3.dp)
+}
+
 @Composable
 internal fun BookCover(
     albumId: Long, gateway: ReaderGateway, modifier: Modifier = Modifier, fadeIn: Boolean = false,
-    size: IntSize = detailCoverSize, returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
+    format: CoverFormat = CoverFormat.Grid, size: IntSize = detailCoverSize, returnedImage: Bitmap? = null, onImage: ((Bitmap?) -> Unit)? = null,
 ) {
     val cached = remember(albumId, gateway, size) { returnedImage ?: gateway.cachedCover(albumId, size) }
     var image by remember(albumId, gateway, size) { mutableStateOf<Bitmap?>(cached) }
@@ -854,8 +904,9 @@ internal fun BookCover(
             fading = false
         }
     }
-    val shape = RoundedCornerShape(14.dp)
-    Box(modifier.clip(shape)) {
+    val shape = RoundedCornerShape(format.radius)
+    val bounds = if (format == CoverFormat.Grid) modifier else modifier.size(format.width, format.height)
+    Box(bounds.clip(shape)) {
         if ((showPlaceholder && image == null) || fading) {
             Image(
                 bitmap = LocalBookCoverPlaceholder.current.value,
@@ -877,24 +928,25 @@ internal fun BookCover(
 }
 
 @Composable
-internal fun SettingsRow(title: String, detail: String, icon: JasmineGlyph, enabled: Boolean, waiting: String? = null, onClick: () -> Unit) {
+internal fun SettingsRow(title: String, detail: String, icon: JasmineGlyph, enabled: Boolean, waiting: String? = null,
+    trailing: JasmineGlyph = JasmineGlyph.Next, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth(), color = Color.Transparent) {
-        Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.heightIn(min = if (detail.isEmpty() && waiting == null) 48.dp else 64.dp).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             JasmineIcon(icon, Modifier.size(22.dp), color = colors.onSurfaceVariant)
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                if (waiting == null) {
+                if (detail.isNotEmpty() && waiting == null) {
                     Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                } else {
+                } else if (waiting != null) {
                     Box(Modifier.height(16.dp), contentAlignment = Alignment.CenterStart) {
                         JasmineLoadingLine(waiting, width = 38.dp)
                     }
                 }
             }
-            JasmineIcon(JasmineGlyph.Next, color = colors.onSurfaceVariant)
+            JasmineIcon(trailing, color = colors.onSurfaceVariant)
         }
     }
 }

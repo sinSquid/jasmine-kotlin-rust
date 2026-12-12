@@ -39,12 +39,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun ShelfIconButton(icon: JasmineGlyph, description: String, enabled: Boolean = true, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
+internal fun ShelfIconButton(icon: JasmineGlyph, description: String, enabled: Boolean = true,
+    tint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurfaceVariant, onClick: () -> Unit) {
     IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)
         .semantics { contentDescription = description }) {
         JasmineIcon(icon, Modifier.size(20.dp),
-            color = colors.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.38f))
+            color = if (enabled) tint else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
     }
 }
 
@@ -158,7 +158,7 @@ internal fun FavoriteFolderManager(
                         ShelfIconButton(JasmineGlyph.Edit, "改名 ${folder.second}", !busy && !creating) {
                             editing = folder; name = folder.second
                         }
-                        ShelfIconButton(JasmineGlyph.Trash, "删除 ${folder.second}", !busy && !creating) { removing = folder }
+                        ShelfIconButton(JasmineGlyph.Trash, "删除 ${folder.second}", !busy && !creating, LocalActionIconColors.current.delete) { removing = folder }
                     }
                 }
             }

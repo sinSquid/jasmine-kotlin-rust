@@ -44,13 +44,13 @@ import kotlinx.coroutines.delay
 internal enum class ToastTone { Info, Success, Failure }
 
 internal class JasmineToastState {
-    internal class Message(val text: String, val tone: ToastTone)
+    internal class Message(val text: String, val tone: ToastTone, val undo: (() -> Unit)?)
 
     internal var message by mutableStateOf<Message?>(null)
         private set
 
-    fun show(text: String, tone: ToastTone = ToastTone.Info) {
-        message = Message(text, tone)
+    fun show(text: String, tone: ToastTone = ToastTone.Info, undo: (() -> Unit)? = null) {
+        message = Message(text, tone, undo)
     }
 
     internal fun dismiss(item: Message) {
@@ -76,7 +76,7 @@ internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = fa
     val entrance = remember(message) { Animatable(0f) }
     LaunchedEffect(message) {
         entrance.animateTo(1f, tween(140))
-        delay(if (message.tone == ToastTone.Failure) 3000 else 2000)
+        delay(if (message.undo != null) 6000 else if (message.tone == ToastTone.Failure) 3000 else 2000)
         state.dismiss(message)
     }
 
@@ -121,7 +121,12 @@ internal fun JasmineToastHost(state: JasmineToastState, abovePanel: Boolean = fa
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 JasmineIcon(glyph, Modifier.size(18.dp), color = accent)
-                Text(message.text, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(message.text, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                message.undo?.let { undo ->
+                    androidx.compose.material3.TextButton(onClick = {
+                        if (state.message === message) { state.dismiss(message); undo() }
+                    }) { Text("撤销") }
+                }
             }
         }
     }

@@ -197,7 +197,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
         Operation::ManageFolder { mutation } => {
             client
                 .manage_folder(mutation)
-                .map_err(|error| error.to_string())?;
+                .map_err(DispatchError::Api)?;
             Ok(json!({"success": true}))
         }
         Operation::DiscussionLogin {
@@ -223,7 +223,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             Ok(json!({"success": true}))
         }
         Operation::WeeklyOptions => {
-            Ok(client.weekly_options().map_err(|error| error.to_string())?)
+            Ok(client.weekly_options().map_err(DispatchError::Api)?)
         }
         Operation::CatalogDirectory => Ok(client
             .catalog_directory()
@@ -232,10 +232,10 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             .comments(album, page)
             .map_err(|error| error.to_string())?),
         Operation::DailyCheckInStatus { day } => {
-            Ok(json!({"signed":client.daily_check_in_status(day).map_err(|error| error.to_string())?}))
+            Ok(json!({"signed":client.daily_check_in_status(day).map_err(DispatchError::Api)?}))
         }
         Operation::CheckIn { day } => {
-            Ok(json!({"message":client.check_in(day).map_err(|error| error.to_string())?}))
+            Ok(json!({"message":client.check_in(day).map_err(DispatchError::Api)?}))
         }
         Operation::Login { .. } => return Err("invalid request".into()),
         Operation::ValidateSession => {
@@ -254,14 +254,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             let favorites = matches!(&filter, CatalogFilter::Favorites { .. });
             let measured = matches!(&filter, CatalogFilter::Browse { .. } | CatalogFilter::Search { .. });
             serde_json::to_value(client.catalog(filter, page, &order).map_err(|error| {
-                if favorites
-                    && matches!(
-                        error,
-                        ReaderError::Authentication | ReaderError::Http(401) | ReaderError::Service(401)
-                    )
-                {
-                    "favorite_login_required".into()
-                } else if measured {
+                if favorites || measured || matches!(error, ReaderError::Http(401) | ReaderError::Service(401)) {
                     DispatchError::Api(error)
                 } else {
                     error.to_string().into()
@@ -307,10 +300,14 @@ fn response_for(input: &str) -> Value {
         Operation::ToggleFavorite { .. } | Operation::ValidateSession |
         Operation::Catalog { filter: CatalogFilter::Browse { .. } | CatalogFilter::Search { .. }, .. }
     ).then(RequestTiming::start);
+    crate::reader::session_jar::take_changes();
+    crate::reader::session_jar::take_base();
     let mut response = match dispatch(request) {
         Ok(value) => json!({"data": value}),
         Err(error) => error.into_json(),
     };
+    let changes = crate::reader::session_jar::take_changes();
+    if !changes.is_empty() { response["cookie_changes"] = json!(changes); response["cookie_base"] = json!(crate::reader::session_jar::take_base()); }
     if let Some(timing) = timing {
         let (rust, http) = timing.elapsed();
         response["timing"] = json!({"rust_ms": rust.as_millis(), "http_ms": http.as_millis()});

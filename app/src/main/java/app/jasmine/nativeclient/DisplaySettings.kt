@@ -57,7 +57,9 @@ internal data class DisplaySettings(
 }
 
 @Composable
-internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, save: suspend (DisplaySettings) -> Unit) {
+internal fun DisplaySettingsDialog(saved: DisplaySettings, inReader: Boolean, close: () -> Unit,
+    save: suspend (DisplaySettings) -> Unit,
+) {
     var option by remember { mutableStateOf(saved) }
     var failed by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -74,6 +76,7 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, close: () -> Unit, sa
     JasmineDialog(
         title = "应用与阅读设置",
         onDismissRequest = close,
+        inWindow = inReader,
         dismissEnabled = !busy,
         scrollable = true,
         actions = { dismiss ->

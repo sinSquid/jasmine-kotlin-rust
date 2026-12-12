@@ -6,11 +6,8 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.ui.unit.IntSize
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -30,7 +27,14 @@ internal data class Album(val id: Long, val title: String, val chapters: List<Ch
     val authors: List<String>, val description: String, val tags: List<String>)
 internal data class Chapter(val title: String, val pageCount: Int, val payload: JSONObject)
 internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap)
-internal data class PageLocation(val file: File, val width: Int, val height: Int)
+internal data class PageLocation(val file: File, val width: Int, val height: Int) {
+    fun sampleFor(viewportWidth: Int): Int {
+        var sample = 1
+        while (width / (sample * 2) >= viewportWidth.coerceAtLeast(1)) sample *= 2
+        while ((width / sample).toLong() * (height / sample) > 4_194_304 || height / sample > 8192) sample *= 2
+        return sample
+    }
+}
 internal class WebsiteVerificationRequired : IOException()
 internal class FavoriteLoginRequired : IOException()
 internal class ApiFailure(val kind: String, val code: Long?, val retryAfter: String? = null) : IOException() {
@@ -52,8 +56,8 @@ internal class ReaderCache(private val directory: File) {
     private data class CoverKey(val account: Long?, val id: Long, val size: IntSize)
 
     private val access = ReentrantReadWriteLock(true)
-    private val covers = object : LruCache<CoverKey, Bitmap>((if (BuildConfig.DEBUG) 256 else 32) * 1024 * 1024) {
-        override fun sizeOf(key: CoverKey, value: Bitmap): Int = value.allocationByteCount
+    private val bitmaps = object : LruCache<Any, Bitmap>((if (BuildConfig.DEBUG) 256 else 32) * 1024 * 1024) {
+        override fun sizeOf(key: Any, value: Bitmap): Int = value.allocationByteCount
     }
     val coverSnapshots = LruCache<Any, CoverSnapshot>(1)
 
@@ -61,16 +65,20 @@ internal class ReaderCache(private val directory: File) {
         action(directory.resolve(account?.toString() ?: "guest"))
     }
 
-    fun cachedCover(account: Long?, id: Long, size: IntSize): Bitmap? = covers.get(CoverKey(account, id, size))
+    fun cachedCover(account: Long?, id: Long, size: IntSize): Bitmap? = bitmaps.get(CoverKey(account, id, size))
 
     fun loadCover(account: Long?, id: Long, size: IntSize, decode: (File) -> Bitmap?): Bitmap? = read(account) { path ->
         val key = CoverKey(account, id, size)
-        covers.get(key) ?: decode(path)?.also { covers.put(key, it) }
+        bitmaps.get(key) ?: decode(path)?.also { bitmaps.put(key, it) }
     }
+
+    fun cachedPage(key: Any): Bitmap? = bitmaps.get(key)
+    fun putPage(key: Any, bitmap: Bitmap) { bitmaps.put(key, bitmap) }
+    fun removePage(key: Any) { bitmaps.remove(key) }
 
     suspend fun clear() = withContext(Dispatchers.IO) {
         access.write {
-            covers.evictAll()
+            bitmaps.evictAll()
             coverSnapshots.evictAll()
             check(directory.deleteRecursively())
         }
@@ -84,7 +92,6 @@ internal class ReaderGateway(
     private val proxy: String? = null,
     private val session: AccountSession? = null,
 ) {
-    private val pageRequests = ConcurrentHashMap<Pair<Chapter, Int>, CompletableDeferred<PageLocation>>()
     private val apiOrigin = api ?: NetworkRoute.Api.defaultOrigin
 
     fun browseOnCooldown(): Boolean {
@@ -170,7 +177,13 @@ internal class ReaderGateway(
         return when (filter) {
             is CatalogQuery.Browse -> measuredApi("categories/filter", request, ::parseCatalogPage)
             is CatalogQuery.Search -> measuredApi("search", request, ::parseCatalogPage)
-            else -> withContext(background) { parseCatalogPage(invoke(request)) }
+            else -> withContext(background) {
+                try { parseCatalogPage(invoke(request)) }
+                catch (failure: ApiFailure) {
+                    if (filter is CatalogQuery.Favorites && failure.loginRejected) throw FavoriteLoginRequired()
+                    throw failure
+                }
+            }
         }
     }
 
@@ -197,7 +210,7 @@ internal class ReaderGateway(
             data.getString("title"),
             List(chapters.length()) { index ->
                 val chapter = chapters.getJSONObject(index)
-                ChapterLink(chapter.getLong("id"), chapter.getString("title"))
+                ChapterLink(chapter.getLong("id"), chapter.optString("title").ifBlank { "第 ${index + 1} 章" })
             },
             if (data.isNull("favorite")) null else data.getBoolean("favorite"),
             data.getJSONArray("authors").let { List(it.length()) { index -> it.getString(index) } },
@@ -257,33 +270,12 @@ internal class ReaderGateway(
         "chapter", JSONObject().put("method", "chapter").put("album", album).put("chapter", chapter),
     ) { data -> Chapter(data.getString("title"), data.getJSONArray("pages").length(), data) }
 
-    suspend fun page(chapter: Chapter, index: Int, viewportWidth: Int): ReaderPage = withContext(readerIo) {
-        val location = pageLocation(chapter, index)
-        cache.read(session?.uid) { directory ->
-            val available = if (location.file.isFile) location else fetch(chapter, index, directory)
-            decodePage(available, viewportWidth)
-        }
-    }
+    fun onlinePages(chapter: Chapter) = ChapterPageCache(cache,
+        locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, directory) } },
+        decode = { location, width -> cache.read(session?.uid) { decodePage(location, width) } },
+    )
 
-    suspend fun preloadPage(chapter: Chapter, index: Int) {
-        withContext(preloadIo) { pageLocation(chapter, index) }
-    }
-
-    private suspend fun pageLocation(chapter: Chapter, index: Int): PageLocation {
-        currentCoroutineContext().ensureActive()
-        val key = chapter to index
-        val pending = CompletableDeferred<PageLocation>()
-        pageRequests.putIfAbsent(key, pending)?.let { return it.await() }
-        try {
-            return cache.read(session?.uid) { directory -> fetch(chapter, index, directory) }
-                .also { pending.complete(it) }
-        } catch (error: Throwable) {
-            pending.completeExceptionally(error)
-            throw error
-        } finally {
-            pageRequests.remove(key, pending)
-        }
-    }
+    fun offlinePages(chapter: OfflineChapter) = ChapterPageCache(cache, chapter.files::get, ::decodePage)
 
     suspend fun downloadPage(chapter: Chapter, index: Int, root: File): PageLocation = withContext(Dispatchers.IO) {
         fetch(chapter, index, root)
@@ -296,18 +288,12 @@ internal class ReaderGateway(
     }
 
     companion object {
-        internal suspend fun offlinePage(location: PageLocation, viewportWidth: Int): ReaderPage = withContext(readerIo) {
-            decodePage(location, viewportWidth)
-        }
+        private val sessionReadMethods = setOf("catalog", "catalog_directory", "comments", "daily_check_in_status",
+            "weekly_options", "album", "chapter")
 
         private fun decodePage(location: PageLocation, viewportWidth: Int): ReaderPage {
             val (file, width, height) = location
-            var sample = 1
-            while (width / (sample * 2) >= viewportWidth) sample *= 2
-            while ((width / sample).toLong() * (height / sample) > 4_194_304 || height / sample > 8192) {
-                sample *= 2
-            }
-            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val options = BitmapFactory.Options().apply { inSampleSize = location.sampleFor(viewportWidth) }
             val bitmap = BitmapFactory.decodeFile(file.absolutePath, options) ?: throw IOException("invalid image")
             return ReaderPage(file, width, height, bitmap)
         }
@@ -330,10 +316,6 @@ internal class ReaderGateway(
 
         @OptIn(ExperimentalCoroutinesApi::class)
         private val background = Dispatchers.IO.limitedParallelism(2)
-        @OptIn(ExperimentalCoroutinesApi::class)
-        private val readerIo = Dispatchers.IO.limitedParallelism(2)
-        @OptIn(ExperimentalCoroutinesApi::class)
-        private val preloadIo = Dispatchers.IO.limitedParallelism(1)
         @OptIn(ExperimentalCoroutinesApi::class)
         private val artworkIo = Dispatchers.IO.limitedParallelism(2)
     }
@@ -379,9 +361,74 @@ internal class ReaderGateway(
         if (api != null) request.put("api", api)
         if (images != null) request.put("images", images)
         if (proxy != null) request.put("proxy", proxy)
-        if (session != null && includeAccount) request.put("session", session.payload)
+        val owner = session?.takeIf { includeAccount && request.optString("method") != "login" }
+        val snapshot = owner?.let { SessionVault.begin(it) }
+        if (snapshot != null && request.optString("method") == "validate_session") {
+            verifySession(request, snapshot, onTiming)
+            return JSONObject().put("valid", true)
+        }
+        try {
+            return perform(request, snapshot, onTiming)
+        } catch (failure: ApiFailure) {
+            if (!failure.loginRejected || snapshot == null) throw failure
+            logRejection(failure)
+            verifySession(request, snapshot, null)
+            val latest = SessionVault.begin(snapshot.owner)
+            if (latest.revision != snapshot.revision && request.optString("method") in sessionReadMethods) {
+                return perform(request, latest, onTiming)
+            }
+            // The original write was rejected. Leave resubmission to the user.
+            throw ApiFailure("session_updated", null)
+        }
+    }
+
+    private fun logRejection(error: ApiFailure) {
+        if (BuildConfig.DEBUG) android.util.Log.d("JasmineSession", "origin=$apiOrigin kind=${error.kind} code=${error.code}")
+    }
+
+    private fun verifySession(request: JSONObject, refused: SessionVault.Request, timing: ((JSONObject?) -> Unit)?) {
+        val owner = refused.owner
+        synchronized(owner.validationLock) {
+            var latest = SessionVault.begin(owner)
+            if (latest.revision == owner.checkedRevision && refused.order <= owner.checkedThrough) {
+                owner.checkedFailure?.let { throw it }
+                return
+            }
+            val check = JSONObject(request.toString()).put("method", "validate_session")
+            for (attempt in 0..1) {
+                val failure = try {
+                    perform(check, latest, timing)
+                    null
+                } catch (error: ApiFailure) {
+                    if (error.loginRejected) logRejection(error)
+                    error
+                }
+                if (failure?.loginRejected == true && !SessionVault.isCurrent(latest)) {
+                    if (attempt == 0) {
+                        latest = SessionVault.begin(owner)
+                        continue
+                    }
+                    throw ApiFailure("unverified", null)
+                }
+                val status = when {
+                    failure == null -> LoginStatus.Authenticated
+                    failure.loginRejected -> LoginStatus.Expired
+                    else -> LoginStatus.Unverified
+                }
+                owner.checkedRevision = latest.revision
+                owner.checkedThrough = SessionVault.report(latest, status)
+                owner.checkedFailure = failure
+                if (failure != null) throw failure
+                return
+            }
+        }
+    }
+
+    private fun perform(request: JSONObject, snapshot: SessionVault.Request?, onTiming: ((JSONObject?) -> Unit)?): JSONObject {
+        if (snapshot != null) request.put("session", snapshot.payload)
         val response = NativeCore.request(request.toString()) ?: throw IOException("reader unavailable")
         val parsed = JSONObject(response)
+        if (snapshot != null) SessionVault.accept(snapshot, parsed)
         onTiming?.invoke(parsed.optJSONObject("timing"))
         if (parsed.has("error")) {
             val error = parsed.getString("error")

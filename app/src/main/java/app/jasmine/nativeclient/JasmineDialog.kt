@@ -34,13 +34,16 @@ internal fun JasmineDialog(
     onDismissRequest: () -> Unit,
     scrollable: Boolean = false,
     dismissEnabled: Boolean = true,
+    inWindow: Boolean = false,
     toast: JasmineToastState? = null,
     actions: (@Composable RowScope.(() -> Unit) -> Unit)? = null,
     content: (@Composable ColumnScope.(() -> Unit) -> Unit)? = null,
 ) {
     JasmineModal(
         onDismissRequest = onDismissRequest,
-        layout = ModalLayout(contentPadding = PaddingValues(20.dp)),
+        layout = ModalLayout(contentPadding = PaddingValues(20.dp),
+            viewport = if (inWindow) ModalViewport.Window else ModalViewport.SafeArea),
+        inWindow = inWindow,
         dismissEnabled = dismissEnabled,
         scrollBody = scrollable,
         contentSpacing = 12.dp,

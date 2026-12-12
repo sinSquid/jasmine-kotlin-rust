@@ -65,6 +65,7 @@ internal fun OfflineShelf(
     retry: (DownloadKey) -> Unit,
     delete: suspend (List<DownloadKey>) -> Unit,
     bottomPadding: Dp,
+    openingChapter: DownloadKey? = null,
 ) {
     val entries by produceState(emptyList<DownloadEntry>(), store, account) {
         OfflineStore.changes.collect { value = withContext(Dispatchers.IO) { store.list(account) } }
@@ -85,6 +86,7 @@ internal fun OfflineShelf(
     var deleting by remember(account) { mutableStateOf(false) }
     var failed by remember(account) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
+    val iconColors = LocalActionIconColors.current
     val canAct = !busy && !deleting
 
     removal?.let { removing ->
@@ -144,7 +146,7 @@ internal fun OfflineShelf(
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 12.dp + bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.Top,
     ) {
         for (chapters in books) {
             val book = chapters.first()
@@ -161,10 +163,10 @@ internal fun OfflineShelf(
                             color = colors.onSurfaceVariant)
                         Spacer(Modifier.width(8.dp))
                         CompositionLocalProvider(LocalViewConfiguration provides coverViewConfiguration) {
-                            Box(Modifier.size(38.dp, 50.dp)
+                            Box(Modifier.size(CoverFormat.Small.width, CoverFormat.Small.height)
                                 .clickable(enabled = canAct, role = Role.Button) { openDetails(albumId) }
                                 .semantics { contentDescription = "查看 ${book.albumTitle} 详情" }) {
-                                BookCover(albumId, gateway, Modifier.matchParentSize(), size = IntSize(150, 200))
+                                BookCover(albumId, gateway, Modifier.matchParentSize(), format = CoverFormat.Small, size = IntSize(160, 204))
                             }
                         }
                         Spacer(Modifier.width(16.dp))
@@ -182,53 +184,60 @@ internal fun OfflineShelf(
                                 style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                    ShelfIconButton(JasmineGlyph.BookTrash, "删除漫画 ${book.albumTitle}", canAct) {
+                    ShelfIconButton(JasmineGlyph.BookTrash, "删除漫画 ${book.albumTitle}", canAct, iconColors.delete) {
                         failed = false
                         removal = OfflineRemoval(chapters, entireBook = true)
                     }
                 }
             }
             if (expanded) items(chapters, key = { "chapter:${it.key.album}:${it.key.chapter}" }) { chapter ->
-                val stateLabel = when (chapter.state) {
-                    "ready" -> "已下载"
-                    "failed" -> "下载失败"
-                    "account" -> "请切回任务所属账号或线路"
-                    else -> null
+                val (icon, description) = when (chapter.state) {
+                    "ready" -> JasmineGlyph.Check to "已下载"
+                    "failed" -> JasmineGlyph.Warning to "下载失败"
+                    "account" -> JasmineGlyph.Lock to "账号或线路不匹配"
+                    "running" -> JasmineGlyph.Download to "下载中"
+                    else -> JasmineGlyph.Clock to "等待下载"
                 }
-                Row(Modifier.fillMaxWidth().padding(start = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
-                        Text(chapter.chapterTitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodyMedium)
-                        if (stateLabel != null) {
-                            Text(stateLabel, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
-                        } else {
-                            Box(Modifier.height(16.dp), contentAlignment = Alignment.CenterStart) {
-                                when {
-                                    chapter.total > 0 -> LinearProgressIndicator(
-                                        progress = { (chapter.downloadedPages.toFloat() / chapter.total).coerceIn(0f, 1f) },
-                                        modifier = Modifier.width(80.dp).height(3.dp).semantics {
-                                            stateDescription = "已下载 ${chapter.downloadedPages} / ${chapter.total} 页"
-                                        },
-                                        drawStopIndicator = {},
-                                    )
-                                    chapter.state == "running" -> JasmineLoadingLine("正在准备下载")
-                                    else -> JasmineIcon(JasmineGlyph.Download, Modifier.size(12.dp).semantics {
-                                        contentDescription = "等待下载"
-                                    }, color = colors.onSurfaceVariant)
-                                }
-                            }
-                        }
+                Row(Modifier.fillMaxWidth().padding(start = 24.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(18.dp, 20.dp).semantics {
+                        contentDescription = if (chapter.state == "running" && chapter.total > 0)
+                            "已下载 ${chapter.downloadedPages} / ${chapter.total} 页" else description
+                    }, contentAlignment = Alignment.TopCenter) {
+                        JasmineIcon(icon, Modifier.size(18.dp), color = when (chapter.state) {
+                            "ready" -> iconColors.read
+                            "failed" -> androidx.compose.ui.graphics.Color(0xFFBE672D)
+                            else -> colors.onSurfaceVariant
+                        })
+                        if (chapter.state == "running" && chapter.total > 0) LinearProgressIndicator(
+                            progress = { (chapter.downloadedPages.toFloat() / chapter.total).coerceIn(0f, 1f) },
+                            modifier = Modifier.align(Alignment.BottomCenter).width(18.dp).height(2.dp),
+                            drawStopIndicator = {},
+                        )
                     }
+                    Spacer(Modifier.width(6.dp))
+                    Text(chapter.chapterTitle, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium)
                     if (chapter.state == "ready") {
-                        ShelfIconButton(JasmineGlyph.ReadOffline, "离线阅读 ${chapter.chapterTitle}", canAct) { open(chapter) }
-                    } else if (chapter.state in setOf("failed", "account", "queued")) {
-                        TextButton(enabled = canAct, onClick = { retry(chapter.key) }) { Text("重试下载") }
+                        if (openingChapter == chapter.key && loadingHasWaited(150)) {
+                            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                                JasmineLoadingLine("正在准备离线阅读", delayMillis = 0)
+                            }
+                        } else {
+                            ShelfIconButton(JasmineGlyph.Play, "离线阅读 ${chapter.chapterTitle}", canAct, iconColors.read) { open(chapter) }
+                        }
+                    } else if (chapter.state == "failed") {
+                        ShelfIconButton(JasmineGlyph.Refresh, "重试下载 ${chapter.chapterTitle}", canAct, iconColors.download) { retry(chapter.key) }
+                    } else if (chapter.state == "account") {
+                        ShelfIconButton(JasmineGlyph.Play, "恢复下载 ${chapter.chapterTitle}", canAct) { retry(chapter.key) }
+                    } else {
+                        Spacer(Modifier.width(48.dp))
                     }
-                    ShelfIconButton(JasmineGlyph.Trash, "删除章节 ${chapter.chapterTitle}", canAct) {
+                    ShelfIconButton(JasmineGlyph.Trash, "删除章节 ${chapter.chapterTitle}", canAct, iconColors.delete) {
                         failed = false
                         removal = OfflineRemoval(listOf(chapter), entireBook = false)
                     }
                 }
+                HorizontalDivider(Modifier.padding(start = 24.dp), color = colors.outlineVariant.copy(alpha = 0.45f))
             }
             item(key = "divider:$albumId") { HorizontalDivider(color = colors.outlineVariant) }
         }
