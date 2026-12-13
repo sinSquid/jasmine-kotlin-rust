@@ -148,6 +148,7 @@ internal fun DiscoverFilterMenu(
 ) {
     JasmineSelect(
         options, selected, expanded = expanded,
+        spacing = if (icon == JasmineGlyph.SortOrder) JasmineSelectSpacing.Compact else JasmineSelectSpacing.Normal,
         onExpandedChange = { if (it) onOpen() else onDismiss() },
         anchor = { current, enabled, open ->
             DiscoverControlIcon(icon, "$label，$current", active = expanded, enabled = enabled, onClick = open)

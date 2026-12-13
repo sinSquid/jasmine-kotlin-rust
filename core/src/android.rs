@@ -292,12 +292,17 @@ fn response_for(input: &str) -> Value {
     )).then(|| RequestTiming::start(request.budget_ms));
     crate::reader::session_jar::take_changes();
     crate::reader::session_jar::take_base();
-    let mut response = match dispatch(request) {
+    let result = dispatch(request);
+    // A rejected request can set an anonymous cookie, including during redirects.
+    let changes = crate::reader::session_jar::take_changes();
+    let base = crate::reader::session_jar::take_base();
+    let mut response = match result {
+        Ok(value) if !changes.is_empty() => json!({
+            "data": value, "cookie_changes": changes, "cookie_base": base
+        }),
         Ok(value) => json!({"data": value}),
         Err(error) => error.into_json(),
     };
-    let changes = crate::reader::session_jar::take_changes();
-    if !changes.is_empty() { response["cookie_changes"] = json!(changes); response["cookie_base"] = json!(crate::reader::session_jar::take_base()); }
     if let Some(timing) = timing {
         let (rust, http) = timing.elapsed();
         response["timing"] = json!({"rust_ms": rust.as_millis(), "http_ms": http.as_millis()});

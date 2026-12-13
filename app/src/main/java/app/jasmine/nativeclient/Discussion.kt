@@ -44,7 +44,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -83,9 +82,9 @@ internal fun Discussion(
     gateway: ReaderGateway, album: Long, account: AccountSession?, toast: JasmineToastState,
     page: Int, pageSize: Int, totalPages: Int, onPage: (Int) -> Unit,
     onPageInfo: (Int, Int) -> Unit, onPostingChanged: (Boolean) -> Unit,
-    tabsIndex: Int, overview: LazyListScope.() -> Unit,
+    listState: androidx.compose.foundation.lazy.LazyListState, tabsIndex: Int, overview: LazyListScope.() -> Unit,
 ) {
-    val listState = rememberLazyListState()
+
     var rows by remember(album) { mutableStateOf<List<CommentLine>>(emptyList()) }
     var attempt by remember(album) { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
@@ -209,7 +208,7 @@ internal fun Discussion(
                                 }
                             })
                         SettingsGlassButton("提交评论", sending && !login, "正在提交评论", !sending && draft.isNotBlank(),
-                            Modifier.width(112.dp), ::sendComment)
+                            Modifier.width(112.dp), onClick = ::sendComment)
                         LaunchedEffect(focusReply) {
                             if (focusReply) {
                                 focus.requestFocus()

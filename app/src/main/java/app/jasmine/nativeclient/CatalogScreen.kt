@@ -94,7 +94,7 @@ import kotlin.random.Random
 import org.json.JSONObject
 import androidx.compose.runtime.LaunchedEffect
 
-internal data class CatalogItem(val id: Long, val title: String, val author: String, val updated: Long? = null)
+internal data class CatalogItem(val id: Long, val title: String, val author: String, val updated: Long? = null, val published: String? = null)
 internal data class CatalogPage(val items: List<CatalogItem>, val total: Long?, val folders: List<Pair<Long, String>>)
 internal data class CatalogDirectory(
     val categories: List<Pair<String, String>>,
@@ -349,7 +349,10 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
     }
 }
 
-internal val catalogOrders = listOf("" to "默认", "mr" to "最新", "tf" to "最多点赞", "mv" to "最多浏览")
+internal val catalogOrders = listOf(
+    "" to "默认", "mr" to "最新", "mv" to "最多浏览", "mp" to "最多图片",
+    "tr" to "最高评分", "md" to "最多评论", "tf" to "最多点赞",
+)
 private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周榜", "m" to "月榜")
 
 @Composable
@@ -481,16 +484,16 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
     }
     if (onSearch != null && favorites == null) {
         val colors = MaterialTheme.colorScheme
-        val dark = colors.surface.luminance() < 0.5f
+        val glassColors = LocalJasmineColors.current.glass
         val scrollingUnderHeader = state.gridState.canScrollBackward
         SubcomposeLayout(layout.fillMaxSize()) { constraints ->
             val header = subcompose("header") {
-                val tint = if (canBlurBackdrop) colors.surface.copy(alpha = if (dark) 0.80f else 0.76f) else colors.surface
+                val tint = if (canBlurBackdrop) colors.surface.copy(alpha = glassColors.headerAlpha) else colors.surface
                 val statusGlass = Modifier.drawWithCache {
                     val statusBottom = statusBarInset.toPx().coerceAtMost(size.height)
                     val fadeBottom = (statusBottom + 8.dp.toPx()).coerceAtMost(size.height)
                     val statusTint = if (scrollingUnderHeader) {
-                        colors.background.copy(alpha = if (dark) 0.80f else 0.76f)
+                        colors.background.copy(alpha = glassColors.headerAlpha)
                     } else {
                         colors.background
                     }
@@ -696,7 +699,7 @@ internal fun CatalogGrid(
                         returnedImage = returned?.images?.get(item.id), onImage = onImage,
                     )
                     if (openingAlbum == item.id && loadingHasWaited(150)) {
-                        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.16f)),
+                        Box(Modifier.matchParentSize().background(FixedColors.black.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center) {
                             JasmineLoadingDots("正在打开${item.title}", 24.dp, delayMillis = 0)
                         }

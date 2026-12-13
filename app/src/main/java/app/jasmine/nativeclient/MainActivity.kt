@@ -101,6 +101,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -511,6 +512,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var awaitingReaderDraw by remember { mutableStateOf<ReadingEntry?>(null) }
     var browserFrame by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     var viewportWidth by remember { mutableIntStateOf(0) }
+    val entryEdges = display.readerEdges(viewportWidth)
     var openingOffline by remember { mutableStateOf<DownloadKey?>(null) }
     var openingPosition by remember { mutableStateOf<ReadingPosition?>(null) }
     var historyRefresh by remember { mutableIntStateOf(0) }
@@ -784,7 +786,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 outgoingOpacity.snapTo(1f)
                 entryLoadingOpacity.snapTo(1f)
                 val (source, page) = resolve()
-                val entry = prepareEntry(source, page, viewportWidth.coerceAtLeast(1), openedAt)
+                val entry = prepareEntry(source, page, (viewportWidth - entryEdges.first - entryEdges.second).coerceAtLeast(1), openedAt)
                 transition = ReaderTransition.Entering
                 readerEntry = entry
                 if (withTimeoutOrNull(2500) { entry.firstFrame.await() } == null) error("Reader did not draw its first page")
@@ -875,8 +877,10 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     fun openWork(id: Long, beforeOpen: () -> Unit = {}) = load {
         val item = gateway.album(id).let { loaded ->
-            loaded.copy(updated = loaded.updated ?: catalog.items.firstOrNull { it.id == id }?.updated
-                ?: favorites.items.firstOrNull { it.id == id }?.updated)
+            val listed = catalog.items.firstOrNull { it.id == id }
+            val saved = favorites.items.firstOrNull { it.id == id }
+            loaded.copy(published = loaded.published ?: listed?.published ?: saved?.published,
+                updated = loaded.updated ?: listed?.updated ?: saved?.updated)
         }
         progress.viewed(account?.uid, item)
         beforeOpen()
@@ -1036,7 +1040,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             val target = gateway.album(item.id)
                             progress.viewed(account?.uid, target)
                             detailStack.add(selectedAlbum)
-                            album = target.copy(updated = target.updated ?: item.updated)
+                            album = target.copy(published = target.published ?: item.published, updated = target.updated ?: item.updated)
                         } }, progress = progress, gateway = gateway, toast = toast, enabled = !busy, account = account,
                         onResume = saved?.let { position -> { openReadingPosition(position, selectedAlbum) } },
                         onPostingChanged = { postingComment = it },
@@ -1357,13 +1361,13 @@ private fun ChapterPages(source: ReadingEntry, title: String,
             anchor.y >= edgeTop && anchor.y < viewport.height - edgeBottom) showControls = !showControls
     }
     BoxWithConstraints(
-        Modifier.fillMaxSize()
+        Modifier.fillMaxSize().background(display.backdrop.color)
             .onGloballyPositioned { viewportOrigin = it.positionInRoot() }
-            .pointerInput(source, edgeTop, edgeBottom) {
-                detectTapGestures { toggleControls(it, size) }
-            },
     ) {
-        val widthPx = with(LocalDensity.current) { maxWidth.roundToPx().coerceAtLeast(1) }
+        val (left, right) = display.readerEdges(constraints.maxWidth)
+        val widthPx = (constraints.maxWidth - left - right).coerceAtLeast(1)
+        val inset = with(density) { Modifier.absolutePadding(left = left.toDp(), right = right.toDp()).clipToBounds() }
+        val imageOrigin = viewportOrigin + Offset(left.toFloat(), 0f)
         val vertical = display.direction == ReaderDirection.Vertical
         val reverse = display.direction == ReaderDirection.RightToLeft
         val pagerMode = display.layout == ReaderLayout.Gallery
@@ -1392,15 +1396,19 @@ private fun ChapterPages(source: ReadingEntry, title: String,
                 }
             }
         }
-        val viewport = with(LocalDensity.current) { IntSize(maxWidth.roundToPx(), maxHeight.roundToPx()) }
-        LaunchedEffect(viewport) { if (zoom?.viewport != viewport) zoom = null }
+        val viewport = IntSize(widthPx, constraints.maxHeight)
+        LaunchedEffect(viewport) {
+            zoom = zoom?.resized(viewport, pagerMode || !vertical)
+            val limit = widthPx * (stripZoom - 1f) / 2f
+            panX = panX.coerceIn(-limit, limit)
+        }
 
         fun zoomPage(page: ReaderPage, index: Int, origin: Offset, scale: Float,
             anchor: Offset, pan: Offset, factor: Float) {
             if (viewport.width <= 0 || viewport.height <= 0) return
             val active = zoom?.takeIf { it.index == index }
-                ?: ReaderZoom(page, index, viewport, scale, origin - viewportOrigin)
-            zoom = active.takeIf { it.apply(anchor - viewportOrigin, pan, factor) }
+                ?: ReaderZoom(page, index, viewport, scale, origin - imageOrigin)
+            zoom = active.takeIf { it.apply(anchor - imageOrigin, pan, factor) }
         }
         val zoomable = display.layout == ReaderLayout.ZoomScroll
         val transformation = rememberTransformableState { zoomChange, pan, _ ->
@@ -1439,12 +1447,12 @@ private fun ChapterPages(source: ReadingEntry, title: String,
         }
         var jump by remember(source) { mutableStateOf<Int?>(null) }
         val cell: @Composable (Int, Modifier, Boolean, Boolean, Boolean) -> Unit = { index, modifier, fitWindow, visible, primary ->
-            PageCell(source, index, sampleWidth, pagesCache::page, modifier,
+            PageCell(source, index, sampleWidth, pagesCache::page, modifier.then(inset),
                 fitWindow, stripZoom, panX, wasDisplayed = pagesCache.wasDisplayed(index), allowPinch = !zoomable, doubleTap = display.doubleTap, primaryFeedback = primary,
                 preparedPage = firstImage.takeIf { index == initialPage } ?: pagesCache.peek(index, sampleWidth),
                 knownSize = knownSizes[index] ?: pageSize?.invoke(index),
                 onSizeKnown = { knownSizes[index] = it },
-                onTap = { toggleControls(it - viewportOrigin, viewport) },
+                onTap = { toggleControls(it - imageOrigin, viewport) },
                 onShowControls = { showControls = !showControls },
                 onZoom = { page, origin, scale, anchor, pan, factor ->
                     zoomPage(page, index, origin, scale, anchor, pan, factor)
@@ -1466,14 +1474,19 @@ private fun ChapterPages(source: ReadingEntry, title: String,
             showControls -> topBarBackdrop(headerHeight, bottomCorner = 16.dp)
             else -> Modifier
         }
-        Box(Modifier.fillMaxSize().then(canvasEffect)) {
+        Box(Modifier.fillMaxSize().then(canvasEffect).pointerInput(source, edgeTop, edgeBottom, left, right) {
+            detectTapGestures {
+                if (it.x < left || it.x >= size.width - right) showControls = !showControls
+                else toggleControls(it, size)
+            }
+        }) {
             key(source, display.layout, display.direction) {
                 val pageAtEntry = remember { visiblePage.coerceIn(0, pageCount - 1) }
                 if (pagerMode) {
                     val pages = rememberPagerState(initialPage = pageAtEntry) { pageCount }
                     LaunchedEffect(jump) { jump?.let { pages.scrollToPage(it); jump = null } }
                     LaunchedEffect(showChapters, showBookmarks, zoom) { if (showChapters || showBookmarks || zoom != null) pages.stopScroll() }
-                    LaunchedEffect(pages) {
+                    LaunchedEffect(pages, sampleWidth, extent) {
                         snapshotFlow { pages.currentPage to pages.currentPageOffsetFraction }.collect { (index, offset) ->
                             if (pages.isScrollInProgress) forward = pages.lastScrolledForward
                             edgeIndex = (index + if (forward && offset > 0) 1 else if (!forward && offset < 0) -1 else 0).coerceIn(0, pageCount - 1)
@@ -1498,6 +1511,14 @@ private fun ChapterPages(source: ReadingEntry, title: String,
                     val initialOffset = if (display.direction == ReaderDirection.Vertical && firstImage != null)
                         ((restoreAnchor?.fraction ?: 0f) * widthPx * firstImage.height / firstImage.width * stripZoom).toInt() else 0
                     val position = rememberLazyListState(initialFirstVisibleItemIndex = pageAtEntry, initialFirstVisibleItemScrollOffset = initialOffset)
+                    val previousWidth = remember { java.util.concurrent.atomic.AtomicInteger(widthPx) }
+                    androidx.compose.runtime.SideEffect {
+                        val old = previousWidth.getAndSet(widthPx)
+                        if (vertical && old != widthPx) {
+                            position.requestScrollToItem(position.firstVisibleItemIndex,
+                                (position.firstVisibleItemScrollOffset.toLong() * widthPx / old).toInt())
+                        }
+                    }
                     LaunchedEffect(position) {
                         snapshotFlow {
                             val first = position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position.firstVisibleItemIndex }
@@ -1511,7 +1532,7 @@ private fun ChapterPages(source: ReadingEntry, title: String,
                         }
                     }
                     if (preloadActive) {
-                        LaunchedEffect(position) {
+                        LaunchedEffect(position, sampleWidth, extent) {
                             snapshotFlow {
                                 val layout = position.layoutInfo
                                 val ahead = !position.lastScrolledBackward
@@ -1567,7 +1588,7 @@ private fun ChapterPages(source: ReadingEntry, title: String,
                 }
             }
             zoom?.let { active ->
-                ZoomedReaderPage(active, Modifier.matchParentSize().semantics {
+                ZoomedReaderPage(active, Modifier.matchParentSize().background(display.backdrop.color).then(inset).semantics {
                     contentDescription = "第 ${active.index + 1} 页，已放大"
                     onClick("切换阅读工具栏") { showControls = !showControls; true }
                 }, doubleTap = display.doubleTap, onTap = { toggleControls(it, viewport) }, onReset = { zoom = null })
@@ -1685,9 +1706,9 @@ private fun ChapterPages(source: ReadingEntry, title: String,
                     .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.End))
                     .padding(bottom = 10.dp)
                     .width(progressWidth)
-                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                    .background(FixedColors.black.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
-                color = Color.White, style = progressStyle, textAlign = TextAlign.End,
+                color = FixedColors.white, style = progressStyle, textAlign = TextAlign.End,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
@@ -1947,9 +1968,10 @@ private fun PageCell(
     val latestPrimaryFeedback by rememberUpdatedState(primaryFeedback)
     val latestSizeKnown by rememberUpdatedState(onSizeKnown)
     val prepared = preparedPage.takeIf { attempt == 0 }
-    val state by key(source, index, widthPx, attempt) {
-        produceState<PageDisplay>(prepared?.let { PageDisplay.Ready(it, false) } ?: PageDisplay.Loading) {
+    val state by key(source, index, attempt) {
+        produceState<PageDisplay>(prepared?.let { PageDisplay.Ready(it, false) } ?: PageDisplay.Loading, widthPx) {
             if (prepared != null) {
+                value = PageDisplay.Ready(prepared, false)
                 latestSizeKnown(IntSize(prepared.width, prepared.height))
                 return@produceState
             }
@@ -1961,7 +1983,7 @@ private fun PageCell(
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
-                PageDisplay.Failed
+                value as? PageDisplay.Ready ?: PageDisplay.Failed
             }
         }
     }

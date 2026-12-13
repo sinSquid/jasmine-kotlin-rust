@@ -44,6 +44,24 @@ impl SessionJar {
         let _ = self.store.lock().unwrap().parse(field, url);
     }
 
+    pub fn has_login_token(&self, url: &Url, token: &str) -> bool {
+        self.store.lock().unwrap().get_request_values(url)
+            .any(|(name, value)| name == "AVS" && value == token)
+    }
+
+    /// Clean the isolated login or restored snapshot. Keep unrelated cookies
+    /// and any matching server-issued AVS, including its original expiry and scope.
+    pub fn discard_other_login_tokens(&self, origin: &Url, keep: Option<&str>) {
+        let mut store = self.store.lock().unwrap();
+        let obsolete: Vec<_> = store.iter_unexpired()
+            .filter(|c| c.domain.matches(origin) && c.name() == "AVS" && Some(c.value()) != keep)
+            .map(|c| (String::from(&c.domain), String::from(&c.path)))
+            .collect();
+        for (domain, path) in obsolete {
+            store.remove(&domain, &path, "AVS");
+        }
+    }
+
     pub fn archive(&self, url: &Url) -> Archive {
         self.store
             .lock()

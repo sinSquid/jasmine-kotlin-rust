@@ -33,8 +33,11 @@ import kotlin.concurrent.write
 
 internal data class ChapterLink(val id: Long, val title: String)
 internal data class Album(val id: Long, val title: String, val chapters: List<ChapterLink>, val favorite: Boolean?,
-    val authors: List<String>, val description: String, val tags: List<String>, val published: Long? = null, val updated: Long? = null,
-    val related: List<CatalogItem> = emptyList())
+    val authors: List<String>, val description: String, val tags: List<String>, val published: String? = null, val updated: Long? = null,
+    val related: List<CatalogItem> = emptyList(),
+    val works: List<String> = emptyList(), val actors: List<String> = emptyList(),
+    val views: Long? = null, val likes: Long? = null, val photos: Long? = null,
+    val commentCount: Long? = null, val liked: Boolean? = null)
 internal data class Chapter(val title: String, val pageCount: Int, val payload: JSONObject)
 internal data class ReaderPage(val file: File, val width: Int, val height: Int, val bitmap: Bitmap)
 internal data class PageLocation(val file: File, val width: Int, val height: Int) {
@@ -319,13 +322,21 @@ internal class ReaderGateway(
         }
     }
 
+    private val catalogDates = android.util.LruCache<Long, Pair<String?, Long?>>(1024)
+
     private fun parseCatalogPage(data: JSONObject): CatalogPage {
         val items = data.getJSONArray("items")
         val folders = data.getJSONArray("folders")
         return CatalogPage(
             List(items.length()) { index ->
                 val item = items.getJSONObject(index)
-                CatalogItem(item.getLong("id"), item.getString("title"), item.getString("author"), normalizedTimestamp(item.opt("updated")))
+                val id = item.getLong("id")
+                val previous = catalogDates.get(id)
+                val published = item.optString("published").takeIf { it.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")) }
+                    ?: previous?.first
+                val updated = normalizedTimestamp(item.opt("updated")) ?: previous?.second
+                if (published != null || updated != null) catalogDates.put(id, published to updated)
+                CatalogItem(id, item.getString("title"), item.getString("author"), updated, published)
             },
             if (data.isNull("total")) null else data.getLong("total"),
             List(folders.length()) { index ->
@@ -346,6 +357,11 @@ internal class ReaderGateway(
     }
 
     private fun parseAlbum(id: Long, data: JSONObject): Album {
+        val dates = catalogDates.get(id)
+        fun count(key: String) = data.opt(key)?.toString()?.toLongOrNull()?.takeIf { it >= 0 }
+        fun terms(key: String) = data.optJSONArray(key)?.let { values ->
+            List(values.length()) { (values.opt(it) as? String).orEmpty().trim() }.filter { it.isNotEmpty() }.distinct()
+        }.orEmpty()
         val chapters = data.getJSONArray("chapters")
         return Album(
             data.getLong("id"),
@@ -355,15 +371,17 @@ internal class ReaderGateway(
                 ChapterLink(chapter.getLong("id"), chapter.optString("title").ifBlank { "第 ${index + 1} 章" })
             },
             if (data.isNull("favorite")) null else data.getBoolean("favorite"),
-            data.getJSONArray("authors").let { List(it.length()) { index -> it.getString(index) } },
+            terms("authors"),
             if (data.isNull("description")) "" else data.getString("description"),
-            data.getJSONArray("tags").let { List(it.length()) { index -> it.getString(index) } },
-            normalizedTimestamp(data.opt("published")), normalizedTimestamp(data.opt("updated")),
+            terms("tags"),
+            dates?.first, dates?.second ?: normalizedTimestamp(data.opt("updated")),
             data.optJSONArray("related")?.let { rows -> List(rows.length()) { index ->
                 val item = rows.getJSONObject(index)
                 CatalogItem(item.getLong("id"), item.getString("title"), item.optString("author"),
                     normalizedTimestamp(item.opt("updated")))
             }.filter { it.id != id }.distinctBy { it.id } }.orEmpty(),
+            terms("works"), terms("actors"), count("total_views"), count("likes"), count("total_photos"),
+            count("comment_total"), data.opt("liked") as? Boolean,
         )
     }
 

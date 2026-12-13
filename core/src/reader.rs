@@ -156,7 +156,13 @@ pub struct Album {
     pub authors: Vec<String>,
     pub description: Option<String>,
     pub tags: Vec<String>,
-    pub published: Option<Value>,
+    pub works: Vec<String>,
+    pub actors: Vec<String>,
+    pub liked: Option<bool>,
+    pub total_views: Option<Value>,
+    pub likes: Option<Value>,
+    pub total_photos: Option<Value>,
+    pub comment_total: Option<Value>,
     pub updated: Option<Value>,
     pub related: Vec<CatalogItem>,
 }
@@ -211,6 +217,7 @@ pub struct CatalogItem {
     pub title: String,
     pub author: String,
     pub updated: Option<Value>,
+    pub published: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -263,8 +270,21 @@ impl ReaderClient {
         let api_origin = origin(api_origin)?;
         let bound = session.filter(|s| s.uid > 0 && s.origin == api_origin.as_str());
         let jar = Arc::new(SessionJar::new(session.map(|_| api_origin.clone()), bound.and_then(|s| s.cookie_jar.as_ref()))?);
-        if let Some(s) = bound.filter(|s| s.cookie_jar.is_none()) {
-            for cookie in s.cookies.split(';').map(str::trim) { jar.add_cookie_str(cookie, &api_origin); }
+        if let Some(session) = bound {
+            if session.cookie_jar.is_none() {
+                for field in session.cookies.split(';').map(str::trim) {
+                    jar.add_cookie_str(field, &api_origin);
+                }
+            } else if let Some(token) = session.cookies.split(';').rev()
+                .find_map(|field| field.trim().strip_prefix("AVS="))
+                .filter(|token| !token.is_empty())
+            {
+                // Older login records kept the authoritative response token last in this header.
+                // Only prune duplicates if that token still exists, unexpired, in the jar.
+                if jar.has_login_token(&api_origin, token) {
+                    jar.discard_other_login_tokens(&api_origin, Some(token));
+                }
+            }
         }
         let authenticated = bound.is_some() && jar.cookies(&api_origin).is_some_and(|h|
             h.to_str().unwrap_or("").split(';').any(|c| c.trim().strip_prefix("AVS=").is_some_and(|v| !v.is_empty())));
@@ -491,6 +511,7 @@ impl ReaderClient {
             return Err(ReaderError::Authentication);
         }
         self.ensure_session()?;
+        self.jar.discard_other_login_tokens(&self.api_origin, None);
         let (response, time) = self.api_request(
             "login",
             &[],
@@ -514,20 +535,14 @@ impl ReaderClient {
         {
             return Err(ReaderError::Authentication);
         }
-        let header = self.jar.cookies(&self.api_origin);
-        let previous = header
-            .as_ref()
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
+        self.jar.discard_other_login_tokens(&self.api_origin, Some(&result.token));
         let token = format!("AVS={}", result.token);
-        let cookies = previous
-            .split(';')
-            .map(str::trim)
-            .filter(|field| !field.is_empty() && !field.starts_with("AVS="))
-            .chain(std::iter::once(token.as_str()))
-            .collect::<Vec<_>>()
-            .join("; ");
-        if !previous.split(';').any(|c| c.trim() == token) { self.jar.add_cookie_str(&token, &self.api_origin); }
+        if !self.jar.has_login_token(&self.api_origin, &result.token) {
+            self.jar.add_cookie_str(&token, &self.api_origin);
+        }
+        let cookies = self.jar.cookies(&self.api_origin)
+            .and_then(|header| header.to_str().ok().map(str::to_owned))
+            .ok_or(ReaderError::Authentication)?;
         Ok(AccountSession {
             cookie_jar: Some(self.jar.archive(&self.api_origin)),
             uid,
@@ -615,7 +630,7 @@ impl ReaderClient {
         order: &str,
     ) -> Result<CatalogPage, ReaderError> {
         let favorites = matches!(&filter, CatalogFilter::Favorites { .. });
-        if page == 0 || !matches!(order, "" | "mr" | "mv" | "mp" | "tf") {
+        if page == 0 || !matches!(order, "" | "mr" | "mv" | "mp" | "tr" | "md" | "tf") {
             return Err(ReaderError::CatalogFilter);
         }
         let page_string = page.to_string();
@@ -704,6 +719,7 @@ impl ReaderClient {
                     title: album.title,
                     author: String::new(),
                     updated: album.updated,
+                    published: None,
                 }]
             } else {
                 Vec::new()
@@ -758,14 +774,20 @@ impl ReaderClient {
             authors: album.author.unwrap_or_default(),
             description: album.description,
             tags: album.tags.unwrap_or_default(),
-            published: album.addtime,
+            works: album.works.unwrap_or_default(),
+            actors: album.actors.unwrap_or_default(),
+            liked: album.liked,
+            total_views: album.total_views,
+            likes: album.likes,
+            total_photos: album.total_photos,
+            comment_total: album.comment_total,
             updated: album.update_at,
             related: album.related_list.unwrap_or_default().into_iter().filter_map(|v| {
                 let id = v.get("id").and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok()))?;
                 let title = v.get("name")?.as_str()?.to_owned();
                 (id > 0 && id != album_id).then(|| CatalogItem { id, title,
                     author: v.get("author").and_then(Value::as_str).unwrap_or("").into(),
-                    updated: v.get("update_at").cloned() })
+                    published: v.get("adddate").cloned(), updated: v.get("update_at").cloned() })
             }).collect(),
         })
     }
@@ -1187,7 +1209,13 @@ struct ApiAlbum {
     author: Option<Vec<String>>,
     description: Option<String>,
     tags: Option<Vec<String>>,
-    addtime: Option<Value>,
+    works: Option<Vec<String>>,
+    actors: Option<Vec<String>>,
+    liked: Option<bool>,
+    total_views: Option<Value>,
+    likes: Option<Value>,
+    total_photos: Option<Value>,
+    comment_total: Option<Value>,
     update_at: Option<Value>,
     #[serde(default)]
     related_list: Option<Vec<Value>>,
@@ -1237,6 +1265,7 @@ impl ApiCatalog {
                     title: item.name,
                     author: item.author.unwrap_or_default(),
                     updated: item.update_at,
+                    published: item.adddate,
                 })
             })
             .collect::<Result<_, ReaderError>>()?;
@@ -1265,6 +1294,7 @@ struct ApiCatalogItem {
     name: String,
     author: Option<String>,
     update_at: Option<Value>,
+    adddate: Option<Value>,
 }
 
 fn parse_favorites(payload: Value) -> Result<CatalogPage, ReaderError> {
@@ -1297,7 +1327,7 @@ fn parse_favorites(payload: Value) -> Result<CatalogPage, ReaderError> {
             Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、"),
             _ => String::new(),
         };
-        Some(CatalogItem { id, title, author, updated: item.get("update_at").cloned() })
+        Some(CatalogItem { id, title, author, published: item.get("adddate").cloned(), updated: item.get("update_at").cloned() })
     }).collect();
     if !rows.is_empty() && items.is_empty() {
         return Err(ReaderError::Response);
@@ -1467,7 +1497,7 @@ mod tests {
         let response: ApiCatalog = serde_json::from_value(serde_json::json!({
             "total": "90",
             "content": [
-                {"id": "11", "name": "first", "author": "reference"},
+                {"id": "11", "name": "first", "author": "reference", "adddate":"2019-12-25", "update_at":1797001554},
                 {"id": 12, "name": "second", "author": null}
             ]
         }))
@@ -1479,6 +1509,9 @@ mod tests {
             [11, 12]
         );
         assert_eq!(page.items[1].author, "");
+        assert_eq!(page.items[0].published.as_ref().unwrap(), "2019-12-25");
+        assert_eq!(page.items[0].updated.as_ref().unwrap(), 1797001554);
+        assert!(page.items[1].published.is_none());
         let empty: ApiCatalog =
             serde_json::from_value(serde_json::json!({"total": null, "content": []})).unwrap();
         assert!(empty.into_page().unwrap().items.is_empty());
@@ -1785,6 +1818,27 @@ mod tests {
         assert_ne!(results[0], results[1]);
         let comments = client.comments(album, 1).unwrap();
         assert!(!comments["list"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "compares anonymous first pages on a live catalog"]
+    fn live_catalog_orders() {
+        let api = std::env::var("JASMINE_TEST_API_ORIGIN").unwrap();
+        let client = ReaderClient::new(&api, &api, None).unwrap();
+        for query in [None, Some("日常"), Some("校园")] {
+            let mut seen = std::collections::HashMap::new();
+            for order in ["", "mr", "mv", "mp", "tr", "md", "tf"] {
+                let filter = if let Some(term) = query {
+                    CatalogFilter::Search { query: term.into(), field: 0 }
+                } else {
+                    CatalogFilter::Browse { category: "0".into(), period: "a".into() }
+                };
+                let page = client.catalog(filter, 1, order).unwrap();
+                let ids: Vec<_> = page.items.iter().map(|item| item.id).collect();
+                assert!(!ids.is_empty());
+                println!("query={query:?} order={order} same_as={:?}", seen.insert(ids, order));
+            }
+        }
     }
 
     #[test]
@@ -2139,6 +2193,57 @@ mod tests {
     }
 
     #[test]
+    fn fresh_login_discards_anonymous_avs_and_restores_server_cookie() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for step in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut stamp = String::new();
+                let mut cookie = String::new();
+                let mut len = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() { break; }
+                    if let Some(v) = line.strip_prefix("tokenparam: ") { stamp = v.split(',').next().unwrap().to_owned(); }
+                    if let Some(v) = line.strip_prefix("cookie: ") { cookie = v.to_owned(); }
+                    if let Some(v) = line.strip_prefix("content-length: ") { len = v.parse().unwrap(); }
+                }
+                reader.read_exact(&mut vec![0; len]).unwrap();
+                let (value, headers) = match step {
+                    0 => ("{}", "Set-Cookie: AVS=anonymous; Path=/\r\nSet-Cookie: site=keep; Path=/\r\n"),
+                    1 => {
+                        assert!(first.starts_with("POST /login "));
+                        assert!(cookie.contains("site=keep"));
+                        assert!(!cookie.contains("AVS="), "login sent a previous AVS");
+                        (r#"{"uid":7,"username":"fixture","s":"valid"}"#,
+                         "Set-Cookie: AVS=valid; Max-Age=604800; Path=/; HttpOnly\r\nSet-Cookie: AVS=obsolete; Path=/favorite\r\n")
+                    }
+                    _ => {
+                        assert!(first.starts_with("GET /favorite?"));
+                        assert_eq!(cookie.split("; ").filter(|c| c.starts_with("AVS=")).collect::<Vec<_>>(), ["AVS=valid"]);
+                        assert!(cookie.contains("site=keep"));
+                        (r#"{"list":[],"total":0}"#, "")
+                    }
+                };
+                let bytes = encrypted_envelope(value, &stamp);
+                write!(socket, "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                socket.write_all(&bytes).unwrap();
+            }
+        });
+        let login = ReaderClient::new(&origin, &origin, None).unwrap();
+        let session = login.login("fixture", "test-password").unwrap();
+        let serialized = serde_json::to_string(&session).unwrap();
+        assert!(serialized.to_lowercase().contains("max-age=604800"));
+        let restored = serde_json::from_str(&serialized).unwrap();
+        ReaderClient::with_session(&origin, &origin, None, Some(&restored)).unwrap().validate_session().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn authenticated_snapshots_reuse_transport_with_separate_cookies() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
@@ -2181,7 +2286,7 @@ mod tests {
         let server = thread::spawn(move || {
             for (expected, value) in [
                 ("/setting", "{}"),
-                ("/album?id=42", r#"{"id":42,"name":"fixture","series":[],"addtime":"1700000000","update_at":1701000000000,"related_list":[{"id":"43","name":"next"}]}"#),
+                ("/album?id=42", r#"{"id":42,"name":"fixture","series":[],"addtime":"1700000000","works":["work"],"actors":["actor"],"total_views":"75012196","likes":"0","total_photos":10216,"comment_total":"16928","liked":false,"update_at":1701000000000,"related_list":[{"id":"43","name":"next"}]}"#),
                 ("/categories/filter?", r#"{"content":[],"total":0}"#),
             ] {
                 let mut socket = listener.accept().unwrap().0;
@@ -2207,7 +2312,13 @@ mod tests {
         });
         let client = ReaderClient::new(&origin, &origin, None).unwrap();
         let album = client.album(42).unwrap();
-        assert_eq!(album.published.unwrap(), Value::String("1700000000".into()));
+        assert_eq!(album.works, ["work"]);
+        assert_eq!(album.actors, ["actor"]);
+        assert_eq!(album.liked, Some(false));
+        assert_eq!(album.likes.unwrap(), "0");
+        assert_eq!(album.total_photos.unwrap(), 10216);
+        assert_eq!(album.total_views.unwrap(), "75012196");
+        assert_eq!(album.comment_total.unwrap(), "16928");
         assert_eq!(album.updated.unwrap(), serde_json::json!(1701000000000u64));
         assert_eq!(album.related[0].id, 43);
         client.catalog(CatalogFilter::Browse { category: "".into(), period: "a".into() }, 1, "").unwrap();
