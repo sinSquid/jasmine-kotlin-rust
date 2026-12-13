@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-const APP_VERSION: &str = "2.1.14";
+const APP_VERSION: &str = "2.1.15";
 const API_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const IMAGE_RESPONSE_LIMIT: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 32_768;
@@ -39,10 +39,22 @@ pub(crate) mod api_timing {
     // The JNI dispatch and reqwest blocking calls run on the same caller thread.
     thread_local! { static HTTP_TIME: Cell<Option<Duration>> = const { Cell::new(None) }; }
 
+    thread_local! { static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) }; }
+
+    pub(super) fn limit(request: &mut reqwest::blocking::Request) -> Result<(), super::ReaderError> {
+        if let Some(end) = DEADLINE.get() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err(super::ReaderError::ResponseTimeout); }
+            *request.timeout_mut() = Some(left);
+        }
+        Ok(())
+    }
+
     pub(crate) struct RequestTiming(Instant);
 
     impl RequestTiming {
-        pub(crate) fn start() -> Self {
+        pub(crate) fn start(budget: Option<u64>) -> Self {
+            DEADLINE.set(budget.map(|ms| Instant::now() + Duration::from_millis(ms.min(6000))));
             HTTP_TIME.set(Some(Duration::ZERO));
             Self(Instant::now())
         }
@@ -55,6 +67,7 @@ pub(crate) mod api_timing {
     impl Drop for RequestTiming {
         fn drop(&mut self) {
             HTTP_TIME.set(None);
+            DEADLINE.set(None);
         }
     }
 
@@ -270,7 +283,7 @@ impl ReaderClient {
                     attempt.stop()
                 }
             }))
-            .connect_timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(15))
             .user_agent(concat!(
                 "Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) ",
@@ -936,6 +949,8 @@ impl ReaderClient {
 
     fn send_bound(&self, builder: RequestBuilder) -> Result<Response, ReaderError> {
         let mut request = builder.build()?;
+        #[cfg(target_os = "android")]
+        api_timing::limit(&mut request)?;
         if !self.authenticated || request.url().origin() != self.api_origin.origin() {
             return Ok(self.http.execute(request)?);
         }
@@ -946,6 +961,8 @@ impl ReaderClient {
             } else {
                 request.headers_mut().remove(reqwest::header::COOKIE);
             }
+            #[cfg(target_os = "android")]
+            api_timing::limit(&mut request)?;
             let response = self.http.execute(request.try_clone().ok_or(ReaderError::Configuration)?)?;
             self.jar.capture(&response);
             let code = response.status().as_u16();

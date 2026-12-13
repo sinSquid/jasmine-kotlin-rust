@@ -48,7 +48,7 @@ import java.util.Locale
 
 internal enum class NetworkRoute(val title: String, val defaultOrigin: String, val initialHosts: List<String>) {
     Api("API 线路", "https://www.cdngwc.net", listOf(
-        "www.cdnutc.cc", "www.cdnbtd.cc", "www.cdngwc.net", "www.cdngwc.club",
+        "www.cdnutc.club", "www.cdnutc.me", "www.cdnutc.cc", "www.cdnbtd.cc", "www.cdngwc.net", "www.cdngwc.club",
     )),
     Images("图源线路", "https://cdn-msp.jmdanjonproxy.vip", listOf(
         "cdn-msp.jmdanjonproxy.vip", "cdn-msp2.jmdanjonproxy.vip", "cdn-msp3.jmdanjonproxy.vip",
@@ -197,6 +197,7 @@ internal class RouteOptimizer(private val scope: kotlinx.coroutines.CoroutineSco
     suspend fun measure(base: NetworkSettings, route: NetworkRoute, host: String): RouteMeasurement? = permits.withPermit {
         try {
             val data = probe(base.withOrigin(route, host), route)
+            if (route == NetworkRoute.Api) ApiRoutes.record(host, "probe", true, data.getLong("milliseconds"), data.getLong("first_byte_ms"))
             RouteMeasurement(data.getLong("milliseconds"), data.getLong("first_byte_ms"), data.getLong("transfer_ms"))
         } catch (e: CancellationException) { throw e }
         catch (e: ApiFailure) { if (e.rateLimited) RouteMeasurement(-1, 0, 0) else null }

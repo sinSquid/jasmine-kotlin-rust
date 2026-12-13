@@ -172,7 +172,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
 
     fun refreshDirectory() {
         if (directoryLoading) return
-        if (directoryLoadedAt?.let { SystemClock.elapsedRealtime() - it < 5 * 60_000L } == true) return
+        if (directoryLoadedAt?.let { SystemClock.elapsedRealtime() - it < 86_400_000L } == true) return
         directoryLoading = true
         directoryFailed = false
         scope.launch {
@@ -180,7 +180,7 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 if (directory == null) gateway.cachedDirectory()?.let { (savedAt, cached) ->
                     applyDirectory(cached)
                     val age = System.currentTimeMillis() - savedAt
-                    if (age in 0 until 300_000L) {
+                    if (age in 0 until 86_400_000L) {
                         directoryLoadedAt = SystemClock.elapsedRealtime() - age
                         return@launch
                     }
@@ -312,6 +312,20 @@ internal class CatalogState(private val gateway: ReaderGateway, private val scop
                 hasMore = result.items.isNotEmpty() && hasNewItems &&
                     (result.total == null || received < result.total)
                 page++
+                if (request is CatalogQuery.Browse || request is CatalogQuery.Search) scope.launch refresh@ {
+                    val fresh = gateway.refreshedList(request, requestedPage) ?: return@refresh
+                    if (requestGeneration != generation || fresh.items.isEmpty()) return@refresh
+                    if (requestedPage == 1 && page == 2 && !loading && gridState.firstVisibleItemIndex == 0) {
+                        loadedIds.clear()
+                        loadedItems.clear()
+                        loadedItems.addAll(fresh.items.filter { loadedIds.add(it.id) })
+                        received = fresh.items.size.toLong()
+                        hasMore = fresh.total == null || received < fresh.total
+                    } else {
+                        val updates = fresh.items.associateBy { it.id }
+                        loadedItems.indices.forEach { i -> updates[loadedItems[i].id]?.let { loadedItems[i] = it } }
+                    }
+                }
                 nextScrollFetchAt = 0L
                 if (requestedPage == 1 && request is CatalogQuery.Search) onSearch(request)
             } catch (canceled: CancellationException) {

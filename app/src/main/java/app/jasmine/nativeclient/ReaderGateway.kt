@@ -4,6 +4,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlin.random.Random
 
 import android.graphics.Bitmap
@@ -100,6 +103,7 @@ internal class ReaderCache(private val directory: File) {
     private val bitmaps = BitmapStore((if (BuildConfig.DEBUG) 256 else 32) * 1024 * 1024)
     val coverSnapshots = LruCache<Any, CoverSnapshot>(1)
 
+    val publicCache = PublicCache(directory.resolveSibling("catalog-v1"))
     val scratch: File get() = directory.resolveSibling("reader-probes")
 
     fun <T> read(account: Long?, action: (File) -> T): T = access.read {
@@ -159,7 +163,11 @@ internal class ReaderGateway(
     private val proxy: String? = null,
     private val session: AccountSession? = null,
     private val preferences: PrivatePreferences? = null,
+    private val fixtureFallback: String? = null,
+    private val network: (() -> android.net.Network?)? = null,
 ) {
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshed = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<JSONObject?>>()
     private val pendingReads = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
 
     fun updateImages(origin: String?) { images = origin }
@@ -235,8 +243,10 @@ internal class ReaderGateway(
         )
     }
 
+    private fun commentKey(album: Long, page: Int) = JSONObject().put("method", "comments").put("album", album).put("page", page)
+
     suspend fun comments(album: Long, page: Int): JSONObject = withContext(background) {
-        readRequest(JSONObject().put("method", "comments").put("album", album).put("page", page))
+        readRequest(commentKey(album, page))
     }
 
     suspend fun discussionLogin(website: String, username: String, password: String): JSONObject = withContext(background) {
@@ -248,6 +258,10 @@ internal class ReaderGateway(
         invoke(JSONObject().put("method", "publish_comment").put("website", website)
             .put("web_session", discussion).put("album", album).put("text", text).put("reply", reply).put("author", author),
             includeAccount = false)
+        val key = commentKey(album, 1).toString()
+        refreshed.remove(key)?.cancel()
+        cache.publicCache.file("$apiOrigin\n$key").delete()
+        Unit
     }
 
     suspend fun dailyCheckInStatus(day: Int): Boolean = withContext(background) {
@@ -321,9 +335,19 @@ internal class ReaderGateway(
         )
     }
 
-    suspend fun album(id: Long): Album = measuredApi("album", JSONObject().put("method", "album").put("id", id)) { data ->
+    private fun albumRequest(id: Long) = JSONObject().put("method", "album").put("id", id)
+    suspend fun album(id: Long): Album = measuredApi("album", albumRequest(id)) { parseAlbum(id, it) }
+    suspend fun refreshedAlbum(id: Long): Album? = refreshed.remove(albumRequest(id).toString())?.await()?.let { parseAlbum(id, it) }
+
+    suspend fun refreshedList(filter: CatalogQuery, page: Int): CatalogPage? {
+        val key = JSONObject().put("method", "catalog").put("filter", filter.payload())
+            .put("page", page).put("order", filter.order).toString()
+        return refreshed.remove(key)?.await()?.let(::parseCatalogPage)
+    }
+
+    private fun parseAlbum(id: Long, data: JSONObject): Album {
         val chapters = data.getJSONArray("chapters")
-        Album(
+        return Album(
             data.getLong("id"),
             data.getString("title"),
             List(chapters.length()) { index ->
@@ -499,6 +523,10 @@ internal class ReaderGateway(
             return invoke(request, onTiming = onTiming)
         }
         val payload = request.toString()
+        val filter = request.optJSONObject("filter")?.optString("kind")
+        val isPublic = method in setOf("catalog_directory", "album", "chapter", "comments", "weekly_options") ||
+            (method == "catalog" && filter != "favorites")
+        if (isPublic) return publicRead(request, payload, filter ?: method, onTiming)
         val key = if (coalescingVersion == null) payload else "$payload\n$coalescingVersion"
         val pending = CompletableDeferred<JSONObject>()
         pendingReads.putIfAbsent(key, pending)?.let { return JSONObject(it.await().toString()) }
@@ -521,6 +549,110 @@ internal class ReaderGateway(
             pending.completeExceptionally(e)
             throw e
         } finally { pendingReads.remove(key, pending) }
+    }
+
+    private suspend fun publicRead(request: JSONObject, key: String, endpoint: String, timing: ((JSONObject?) -> Unit)?): JSONObject {
+        val ttl = when (endpoint) {
+            "album" -> 360L
+            "comments" -> 5L
+            "browse", "search", "weekly", "weekly_options" -> 30L
+            else -> 0L
+        }
+        val file = cache.publicCache.file("$apiOrigin\n$key")
+        val cached = if (ttl > 0) cache.publicCache.read(file) else null
+        suspend fun fetch(rank: Int): JSONObject {
+            val pending = CompletableDeferred<JSONObject>()
+            while (true) {
+                val other = pendingReads.putIfAbsent(key, pending) ?: break
+                try { return JSONObject(other.await().toString()) }
+                catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    pendingReads.remove(key, other)
+                }
+            }
+            try {
+                val data = withContext(ReadQueue.dispatcher(rank)) {
+                    routedRead(request, endpoint, timing)
+                }
+                currentCoroutineContext().ensureActive()
+                if (ttl > 0) try { cache.publicCache.write(file, data) }
+                catch (_: IOException) { Log.w("JasmineApi", "Cache write failed endpoint=$endpoint") }
+                pending.complete(data)
+                return data
+            } catch (e: Throwable) {
+                pending.completeExceptionally(e)
+                throw e
+            } finally { pendingReads.remove(key, pending) }
+        }
+        if (cached != null) {
+            val age = System.currentTimeMillis() - file.lastModified()
+            val stale = age !in 0 until ttl * 60000 || (endpoint == "album" && age >= 7_200_000L)
+            if (stale || (endpoint == "album" && session != null)) {
+                if (refreshed.size > 32) refreshed.entries.removeIf { it.value.isCompleted }
+                refreshed.computeIfAbsent(key) {
+                    refreshScope.async {
+                        try { fetch(3) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { Log.w("JasmineApi", "Refresh failed endpoint=$endpoint"); null }
+                    }
+                }
+            }
+            if (BuildConfig.DEBUG) Log.d("JasmineApi", "cache=$endpoint stale=$stale")
+            return cached
+        }
+        return fetch(when (endpoint) {
+            "chapter" -> 0
+            "album", "search" -> 1
+            "catalog_directory", "weekly_options" -> 3
+            else -> 2
+        })
+    }
+
+    private suspend fun routedRead(request: JSONObject, endpoint: String, timing: ((JSONObject?) -> Unit)?): JSONObject {
+        val local = apiOrigin.startsWith("http://")
+        if (!local && network != null) {
+            val active = network.invoke()
+            ApiRoutes.networkChanged(active)
+            if (active == null) throw ApiFailure("connection", null)
+        }
+        val saved = if (local) null else preferences?.load(RouteDirectory.key)
+        val candidates = if (local) listOfNotNull(apiOrigin, fixtureFallback).toMutableList() else
+            (listOf(apiOrigin) + RouteDirectory.decode(saved, NetworkSettings()).official(NetworkRoute.Api) +
+                NetworkRoute.Api.initialHosts.map { "https://$it" }).distinct().toMutableList()
+        val now = SystemClock.elapsedRealtime()
+        if ((browseCooldowns[apiOrigin] ?: 0L) > now) throw ApiFailure("http", 429)
+        candidates.removeAll { (browseCooldowns[it] ?: 0L) > now }
+        val deadline = now + 12000
+        var failure: ApiFailure? = null
+        repeat(2) {
+            currentCoroutineContext().ensureActive()
+            val host = ApiRoutes.choose(candidates, endpoint) ?: throw failure ?: ApiFailure("connection", null)
+            candidates.remove(host)
+            val started = SystemClock.elapsedRealtime()
+            if (started >= deadline) throw ApiFailure("timeout", null)
+            val call = JSONObject(request.toString()).put("api", host).put("budget_ms", minOf(6000L, deadline - started))
+            images?.let { call.put("images", it) }
+            proxy?.let { call.put("proxy", it) }
+            val personal = host == apiOrigin && endpoint == "album" && session != null
+            try {
+                val result = perform(call, if (personal) session?.let { SessionVault.begin(it) } else null, timing)
+                if (!personal && endpoint == "album") {
+                    result.remove("favorite")
+                    result.remove("liked")
+                }
+                val elapsed = SystemClock.elapsedRealtime() - started
+                ApiRoutes.record(host, endpoint, true, elapsed)
+                if (BuildConfig.DEBUG) Log.d("JasmineApi", "route=$host endpoint=$endpoint ok ms=$elapsed")
+                return result
+            } catch (e: ApiFailure) {
+                Log.w("JasmineApi", "route=$host endpoint=$endpoint kind=${e.kind} code=${e.code}")
+                if (e.rateLimited) coolDown(host, e.retryAfter)
+                if (!e.retryable) throw e
+                ApiRoutes.record(host, endpoint, false, SystemClock.elapsedRealtime() - started)
+                failure = e
+            }
+        }
+        throw failure ?: ApiFailure("timeout", null)
     }
 
     private suspend fun <T> measuredApi(endpoint: String, request: JSONObject, decode: (JSONObject) -> T): T {
@@ -623,7 +755,7 @@ internal class ReaderGateway(
         val origin = when (request.getString("method")) {
             "probe_route", "refresh_routes", "discussion_login", "publish_comment" -> null
             "page", "cover", "avatar" -> request.optString("images").ifEmpty { NetworkRoute.Images.defaultOrigin }
-            else -> apiOrigin
+            else -> request.optString("api", apiOrigin)
         }
         if (origin != null) {
             val remaining = (browseCooldowns[origin] ?: 0L) - SystemClock.elapsedRealtime()

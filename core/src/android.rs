@@ -68,6 +68,7 @@ impl DispatchError {
 
 #[derive(Deserialize)]
 struct Request {
+    budget_ms: Option<u64>,
     api: Option<String>,
     images: Option<String>,
     proxy: Option<String>,
@@ -249,15 +250,7 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             page,
             order,
         } => {
-            let favorites = matches!(&filter, CatalogFilter::Favorites { .. });
-            let measured = matches!(&filter, CatalogFilter::Browse { .. } | CatalogFilter::Search { .. });
-            serde_json::to_value(client.catalog(filter, page, &order).map_err(|error| {
-                if favorites || measured || matches!(error, ReaderError::Http(401) | ReaderError::Service(401)) {
-                    DispatchError::Api(error)
-                } else {
-                    error.to_string().into()
-                }
-            })?)
+            serde_json::to_value(client.catalog(filter, page, &order).map_err(DispatchError::Api)?)
         }
         Operation::Album { id } => {
             serde_json::to_value(client.album(id).map_err(DispatchError::Api)?)
@@ -292,11 +285,11 @@ fn response_for(input: &str) -> Value {
     let Ok(request) = serde_json::from_str::<Request>(input) else {
         return json!({"error": "invalid request"});
     };
-    let timing = matches!(&request.operation,
+    let timing = (request.budget_ms.is_some() || matches!(&request.operation,
         Operation::CatalogDirectory | Operation::Album { .. } | Operation::Chapter { .. } |
         Operation::ToggleFavorite { .. } | Operation::ValidateSession |
         Operation::Catalog { filter: CatalogFilter::Browse { .. } | CatalogFilter::Search { .. }, .. }
-    ).then(RequestTiming::start);
+    )).then(|| RequestTiming::start(request.budget_ms));
     crate::reader::session_jar::take_changes();
     crate::reader::session_jar::take_base();
     let mut response = match dispatch(request) {

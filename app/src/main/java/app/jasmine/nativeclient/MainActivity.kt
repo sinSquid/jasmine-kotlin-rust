@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
         val maintenance = CacheMaintenance(readerCache, preferences)
         val progress = ReadingProgress(this)
         val offlineStore = OfflineStore(this)
+        val connectivity = getSystemService(android.net.ConnectivityManager::class.java)
         val fixtureApi = if (BuildConfig.DEBUG) intent.getStringExtra("jasmine_fixture_api") else null
         val fixtureImages = if (BuildConfig.DEBUG) intent.getStringExtra("jasmine_fixture_images") else null
 
@@ -171,7 +172,7 @@ class MainActivity : ComponentActivity() {
             fixtureApi.takeIf { useFixtures } ?: settings.api.ifEmpty { null },
             fixtureImages.takeIf { useFixtures } ?: settings.images.ifEmpty { null },
             settings.proxy.takeIf { it.isNotEmpty() },
-            session, preferences,
+            session, preferences, fixtureFallback = if (BuildConfig.DEBUG && fixtureApi != null) intent.getStringExtra("jasmine_fixture_fallback") else null, network = { connectivity?.activeNetwork },
         )
         setContent {
             var settings by remember { mutableStateOf<NetworkSettings?>(null) }
@@ -900,6 +901,13 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
 
     BackHandler(readerJob != null || transition != null || album != null || tab != MainTab.Discover || busy, onBack = ::back)
     val selectedAlbum = album
+    LaunchedEffect(gateway, selectedAlbum?.id) {
+        val shown = selectedAlbum ?: return@LaunchedEffect
+        val latest = gateway.refreshedAlbum(shown.id) ?: return@LaunchedEffect
+        if (album === shown && shown.id !in favoriteRequests) {
+            album = latest.copy(published = latest.published ?: shown.published, updated = latest.updated ?: shown.updated)
+        }
+    }
     val overview = selectedAlbum == null
     val loadingVisible = busy && showBusy && openingFavorite == null
     val discoverUnderStatusBar = overview && tab == MainTab.Discover
