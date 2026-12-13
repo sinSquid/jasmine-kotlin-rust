@@ -932,11 +932,11 @@ impl ReaderClient {
             &PageTarget {
                 album_id: chapter.album_id, chapter_id: chapter.chapter_id,
                 scramble_id: chapter.scramble_id, name: name.clone(),
-            }, cache, None,
+            }, cache, None, false,
         )
     }
 
-    pub fn page_target_file(&self, page: &PageTarget, cache: &Path, retry_after: Option<&str>) -> Result<PageFile, ReaderError> {
+    pub fn page_target_file(&self, page: &PageTarget, cache: &Path, retry_after: Option<&str>, transient: bool) -> Result<PageFile, ReaderError> {
         let name = &page.name;
         if page.album_id == 0 || page.chapter_id == 0 || !valid_image_name(name) {
             return Err(ReaderError::Chapter);
@@ -978,10 +978,20 @@ impl ReaderClient {
 
         fs::create_dir_all(&directory)?;
         let mut temporary = NamedTempFile::new_in(&directory)?;
-        image
-            .write_to(temporary.as_file_mut(), ImageFormat::Png)
-            .map_err(|_| ReaderError::Image)?;
-        temporary.as_file().sync_all()?;
+        {
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use std::io::Write;
+            let mut writer = io::BufWriter::with_capacity(64 * 1024, temporary.as_file_mut());
+            if transient {
+                image.write_with_encoder(PngEncoder::new_with_quality(
+                    &mut writer, CompressionType::Fast, FilterType::Sub,
+                ))
+            } else {
+                image.write_to(&mut writer, ImageFormat::Png)
+            }.map_err(|_| ReaderError::Image)?;
+            writer.flush()?;
+        }
+        if !transient { temporary.as_file().sync_all()?; }
         temporary.persist(&path).map_err(|error| error.error)?;
         Ok(PageFile {
             path,

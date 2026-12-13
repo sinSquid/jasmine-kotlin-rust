@@ -138,6 +138,8 @@ enum Operation {
     },
     Page {
         target: PageTarget,
+        #[serde(default)]
+        transient: bool,
         cache: String,
     },
 }
@@ -273,10 +275,11 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
         ),
         Operation::Page {
             target,
+            transient,
             cache,
         } => serde_json::to_value(
             client
-                .page_target_file(&target, Path::new(&cache), request.cache_only_retry_after.as_deref())
+                .page_target_file(&target, Path::new(&cache), request.cache_only_retry_after.as_deref(), transient)
                 .map_err(DispatchError::Api)?,
         ),
     };

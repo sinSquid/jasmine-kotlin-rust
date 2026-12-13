@@ -486,7 +486,7 @@ internal class ReaderGateway(
         if (refreshIndex != null) cache.protect(fresh, fresh)
         return ChapterPageCache(cache,
         onRelease = { cache.unprotect(guard); if (refreshIndex != null) cache.unprotect(fresh) },
-        locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, if (index == refreshIndex) fresh else directory) } },
+        locate = { index -> cache.read(session?.uid) { directory -> fetch(chapter, index, if (index == refreshIndex) fresh else directory, transient = true) } },
         localPreview = { index ->
             val data = chapter.payload
             val name = data.getJSONArray("pages").getString(index)
@@ -508,14 +508,14 @@ internal class ReaderGateway(
         fetch(chapter, index, root)
     }
 
-    private fun fetch(chapter: Chapter, index: Int, directory: File): PageLocation {
+    private fun fetch(chapter: Chapter, index: Int, directory: File, transient: Boolean = false): PageLocation {
         val manifest = chapter.payload
         val page = JSONObject()
             .put("album_id", manifest.getLong("album_id"))
             .put("chapter_id", manifest.getLong("chapter_id"))
             .put("scramble_id", manifest.getLong("scramble_id"))
             .put("name", manifest.getJSONArray("pages").getString(index))
-        val data = invoke(JSONObject().put("method", "page").put("target", page).put("cache", directory.absolutePath))
+        val data = invoke(JSONObject().put("method", "page").put("transient", transient).put("target", page).put("cache", directory.absolutePath))
         return PageLocation(File(data.getString("path")), data.getInt("width"), data.getInt("height"))
     }
 
