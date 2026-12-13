@@ -85,6 +85,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -110,6 +112,8 @@ internal fun AlbumScreen(
     onPostingChanged: (Boolean) -> Unit,
     onDownload: (List<ChapterLink>) -> Unit,
     onConfirmedDownload: suspend (List<ChapterLink>) -> Unit,
+    likeBusy: Boolean,
+    onLike: () -> Unit,
     favoriteBusy: Boolean,
     onFavorite: () -> Unit,
     onMove: () -> Unit,
@@ -251,7 +255,7 @@ internal fun AlbumScreen(
                     }
 
                 }
-                AlbumStatistics(album)
+                AlbumStatistics(album, enabled && !posting, likeBusy, onLike)
                 Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                     val actionColors = LocalActionIconColors.current
                     AlbumActionIcon(
@@ -603,24 +607,38 @@ private fun compactCount(value: Long): String =
     if (value < 10000) value.toString() else String.format(java.util.Locale.ROOT, "%.1f万", value / 10000.0)
 
 @Composable
-private fun AlbumStatistics(album: Album) {
+private fun AlbumStatistics(album: Album, enabled: Boolean, busy: Boolean, onLike: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val status = LocalJasmineColors.current.status
     if (album.views == null && album.likes == null && album.photos == null) return
-    Row(Modifier.fillMaxWidth().height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().height(32.dp), horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically) {
         @Composable
-        fun Stat(label: String, value: Long?, glyph: JasmineGlyph, tint: Color) {
+        fun Stat(label: String, value: Long?, glyph: JasmineGlyph, tint: Color, action: Boolean = false) {
             if (value == null) return
-            Row(Modifier.weight(1f).semantics(mergeDescendants = true) { contentDescription = "$label $value" },
+            val clickable = if (action) Modifier.widthIn(min = 48.dp).height(32.dp)
+                .clickable(enabled = enabled && !busy, role = Role.Button, onClick = onLike) else Modifier
+            Row(clickable.semantics(mergeDescendants = true) { contentDescription = "$label $value" },
                 horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                JasmineIcon(glyph, Modifier.size(16.dp), tint)
+                if (action) {
+                    val color by androidx.compose.animation.animateColorAsState(tint,
+                        androidx.compose.animation.core.tween(180), label = "Like tint")
+                    val scale by androidx.compose.animation.core.animateFloatAsState(if (busy) 0.86f else 1f,
+                        androidx.compose.animation.core.tween(180), label = "Like size")
+                    Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+                        if (busy && loadingHasWaited(150)) JasmineLoadingDots("正在更新喜欢状态", 16.dp)
+                        else JasmineIcon(glyph, Modifier.size(16.dp).graphicsLayer { scaleX = scale; scaleY = scale }, color)
+                    }
+                } else JasmineIcon(glyph, Modifier.size(16.dp), tint)
                 Text(compactCount(value), Modifier.padding(start = 4.dp), color = colors.onSurfaceVariant,
                     fontSize = 12.sp, maxLines = 1)
             }
         }
         Stat("观看", album.views, JasmineGlyph.Eye, status.views)
-        Stat("点赞", album.likes, if (album.liked == true) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
-            status.likes)
+        val liked = album.liked == true
+        Stat(if (liked) "取消喜欢" else "喜欢", album.likes,
+            if (liked) JasmineGlyph.FavoriteFilled else JasmineGlyph.Favorite,
+            if (liked) LocalActionIconColors.current.favorite else colors.onSurfaceVariant, action = true)
         Stat("图片", album.photos, JasmineGlyph.Photo, status.photos)
     }
 }

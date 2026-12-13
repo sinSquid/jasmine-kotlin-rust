@@ -287,6 +287,28 @@ internal class ReaderGateway(
         measuredApi("favorite/session", JSONObject().put("method", "validate_session")) { Unit }
     }
 
+    private val confirmedLikes = LruCache<Long, Pair<Boolean, Long>>(64)
+
+    suspend fun setLike(id: Long, desired: Boolean): Pair<Boolean, Long> = withContext(background) {
+        val owner = session ?: throw ApiFailure("authentication", null)
+        fun status(): Pair<Boolean, Long> {
+            val data = invoke(albumRequest(id))
+            val liked = data.opt("liked") as? Boolean ?: throw ApiFailure("response", null)
+            val count = data.opt("likes")?.toString()?.toLongOrNull()?.takeIf { it >= 0 }
+                ?: throw ApiFailure("response", null)
+            if (!SessionVault.isCurrentOwner(owner)) throw ApiFailure("superseded", null)
+            return liked to count
+        }
+        val before = status()
+        val result = if (before.first == desired) before else {
+            invoke(JSONObject().put("method", "toggle_like").put("id", id))
+            status()
+        }
+        if (result.first != desired) throw ApiFailure("unconfirmed", null)
+        confirmedLikes.put(id, result)
+        result
+    }
+
     suspend fun toggleFavorite(id: Long): Boolean = measuredApi(
         "favorite/toggle", JSONObject().put("method", "toggle_favorite").put("id", id),
     ) { it.getBoolean("favorite") }
@@ -361,6 +383,10 @@ internal class ReaderGateway(
 
     private fun parseAlbum(id: Long, data: JSONObject): Album {
         val dates = catalogDates.get(id)
+        val confirmed = if (data.isNull("liked")) confirmedLikes.get(id) else {
+            confirmedLikes.remove(id)
+            null
+        }
         fun count(key: String) = data.opt(key)?.toString()?.toLongOrNull()?.takeIf { it >= 0 }
         fun terms(key: String) = data.optJSONArray(key)?.let { values ->
             List(values.length()) { (values.opt(it) as? String).orEmpty().trim() }.filter { it.isNotEmpty() }.distinct()
@@ -383,8 +409,8 @@ internal class ReaderGateway(
                 CatalogItem(item.getLong("id"), item.getString("title"), item.optString("author"),
                     normalizedTimestamp(item.opt("updated")))
             }.filter { it.id != id }.distinctBy { it.id } }.orEmpty(),
-            terms("works"), terms("actors"), count("total_views"), count("likes"), count("total_photos"),
-            count("comment_total"), data.opt("liked") as? Boolean,
+            terms("works"), terms("actors"), count("total_views"), confirmed?.second ?: count("likes"), count("total_photos"),
+            count("comment_total"), confirmed?.first ?: (data.opt("liked") as? Boolean),
         )
     }
 

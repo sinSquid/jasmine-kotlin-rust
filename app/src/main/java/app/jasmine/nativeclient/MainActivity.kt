@@ -531,6 +531,10 @@ private class PageSequence(val parts: List<ReaderPart>) {
         }
         error("Invalid reader position")
     }
+    fun range(keys: List<Any?>): IntRange {
+        val visible = keys.mapNotNull(::locate).map { start(it.part) + it.index }
+        return if (visible.isEmpty()) IntRange.EMPTY else visible.min()..visible.max()
+    }
     fun locate(key: Any?): StripPage? {
         val value = key as? String ?: return null
         val id = value.substringBefore(':').toLongOrNull() ?: return null
@@ -677,6 +681,32 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 busy = false
                 openingFavorite = null
             }
+        }
+    }
+
+    val likeRequests = remember(gateway) { mutableStateMapOf<Long, Boolean>() }
+    fun changeLike(work: Album) {
+        if (account == null) return onAccount()
+        if (loginStatus == LoginStatus.Expired) return onLocalRelogin()
+        if (loginStatus == LoginStatus.Checking || work.liked == null) {
+            toast.show("暂时无法确认喜欢状态，请稍后再试", ToastTone.Failure)
+            return
+        }
+        if (likeRequests.put(work.id, true) != null) return
+        catalogScope.launch {
+            try {
+                val (liked, count) = gateway.setLike(work.id, !work.liked)
+                album?.takeIf { it.id == work.id }?.let { album = it.copy(liked = liked, likes = count) }
+                onSessionValidated()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                val message = when {
+                    e is ApiFailure && e.rateLimited -> "操作频繁，请稍后再试"
+                    e is ApiFailure && e.loginRejected -> "登录已失效，请重新登录"
+                    else -> "未能确认喜欢状态，请重新查看详情"
+                }
+                toast.show(message, ToastTone.Failure)
+            } finally { likeRequests.remove(work.id) }
         }
     }
 
@@ -1103,7 +1133,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             submitDownload { downloads.enqueue(account?.uid, selectedAlbum, chapters) }
                         }, onConfirmedDownload = { chapters ->
                             downloads.enqueue(account?.uid, selectedAlbum, chapters)
-                        }, favoriteBusy = favoriteRequests[selectedAlbum.id] == true, onFavorite = { toggleFavorite(selectedAlbum.id) }, onMove = {
+                        }, likeBusy = likeRequests[selectedAlbum.id] == true, onLike = { changeLike(selectedAlbum) },
+                        favoriteBusy = favoriteRequests[selectedAlbum.id] == true, onFavorite = { toggleFavorite(selectedAlbum.id) }, onMove = {
                             moveFolders = selectedAlbum.id
                         }, onSearchTerm = { term, field ->
                             albumUiState.removeState(selectedAlbum.id)
@@ -1411,7 +1442,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
     val knownSizes = part.sizes
     val preloadActive = interactive
     var hasDrawnPage by remember(source) { mutableStateOf(false) }
-    var edgeIndex by remember(sequence, display.layout, display.direction) { mutableIntStateOf(-1) }
+    var visibleRange by remember(sequence, display.layout, display.direction) { mutableStateOf(IntRange.EMPTY) }
     val controlInsets = WindowInsets.systemBarsIgnoringVisibility
         .union(WindowInsets.displayCutout).union(WindowInsets.systemGestures)
     val density = LocalDensity.current
@@ -1512,20 +1543,30 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         }
         LaunchedEffect(source, sequence, preloadCount, sampleWidth, showChapters, preloadActive) {
             if (!preloadActive || showChapters || preloadCount == 0) return@LaunchedEffect
-            snapshotFlow { if (hasDrawnPage) edgeIndex to forward else null }.conflate().collect { edge ->
-                if (edge == null || edge.first !in 0 until sequence.count) return@collect
-                val step = if (edge.second) 1 else -1
-                for (distance in 1..preloadCount) {
-                    val index = edge.first + step * distance
-                    if (index !in 0 until sequence.count || edgeIndex != edge.first || forward != edge.second) break
-                    val (owner, local) = sequence.page(index)
-                    try {
-                        val loc = owner.cache.warmFile(local)
-                        owner.sizes[local] = IntSize(loc.width, loc.height)
-                        if (edgeIndex != edge.first || forward != edge.second) break
-                        owner.cache.warmImage(local, sampleWidth)
-                    } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { continue }
+            snapshotFlow { if (hasDrawnPage) visibleRange to forward else null }.collectLatest { edge ->
+                if (edge == null || edge.first.isEmpty()) return@collectLatest
+                val reverseCount = when (preloadCount) {
+                    2 -> 1
+                    4, 8 -> 2
+                    12 -> 3
+                    16 -> 4
+                    else -> 0
+                }
+                for (ahead in listOf(edge.second, !edge.second)) {
+                    val count = if (ahead == edge.second) preloadCount else reverseCount
+                    for (distance in 1..count) {
+                        coroutineContext.ensureActive()
+                        val index = if (ahead) edge.first.last + distance else edge.first.first - distance
+                        if (index !in 0 until sequence.count) break
+                        val (owner, local) = sequence.page(index)
+                        if (owner.cache.peek(local, sampleWidth) != null) continue
+                        try {
+                            val loc = owner.cache.warmFile(local)
+                            owner.sizes[local] = IntSize(loc.width, loc.height)
+                            owner.cache.warmImage(local, sampleWidth)
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { continue }
+                    }
                 }
             }
         }
@@ -1634,11 +1675,12 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                         snapshotFlow {
                             val index = pages.currentPage
                             val info = pages.layoutInfo.visiblePagesInfo.firstOrNull { it.index == index }
-                            Triple(info?.key, pages.lastScrolledForward, pages.isScrollInProgress)
-                        }.collect { (key, ahead, moving) ->
+                            Triple(info?.key, pages.lastScrolledForward, pages.isScrollInProgress) to pages.layoutInfo.visiblePagesInfo.map { it.key }
+                        }.collect { (current, keys) ->
+                            val (key, ahead, moving) = current
                             val page = sequence.locate(key) ?: return@collect
                             if (moving) forward = ahead
-                            edgeIndex = sequence.start(page.part) + page.index
+                            visibleRange = sequence.range(keys)
                             page.part.cache.keepAround(page.index..page.index, sampleWidth, forward, extent, false)
                             if (!moving) reportPosition(page)
                         }
@@ -1675,13 +1717,11 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                             val layout = position.layoutInfo
                             val ahead = !position.lastScrolledBackward
                             val items = layout.visibleItemsInfo
-                            val edge = if (ahead) items.lastOrNull() else items.firstOrNull()
-                            edge?.key to ahead
-                        }.collect { (key, ahead) ->
-                            val page = sequence.locate(key) ?: return@collect
+                            items.map { it.key } to ahead
+                        }.collect { (keys, ahead) ->
                             forward = ahead
-                            edgeIndex = sequence.start(page.part) + page.index
-                            val visible = position.layoutInfo.visibleItemsInfo.mapNotNull { sequence.locate(it.key) }
+                            visibleRange = sequence.range(keys)
+                            val visible = keys.mapNotNull(sequence::locate)
                             for (owner in sequence.parts) {
                                 val first = visible.firstOrNull { it.part === owner } ?: continue
                                 val last = visible.last { it.part === owner }

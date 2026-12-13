@@ -565,12 +565,36 @@ impl ReaderClient {
         if !self.authenticated {
             return Err(ReaderError::Authentication);
         }
-        self.read_api("favorite", &[("page", "1"), ("folder_id", "0"), ("o", "mr")])?;
+        let check = || self.read_api("favorite", &[("page", "1"), ("folder_id", "0"), ("o", "mr")]);
+        match check() {
+            Err(ReaderError::Http(401)) => {
+                // Retry only this read, without anonymous cookies from a rejected response.
+                session_jar::take_changes();
+                session_jar::take_base();
+                check()?;
+            }
+            result => { result?; }
+        }
         let current = self.jar.request_header(&self.api_origin);
         if !current.as_ref().and_then(|h| h.to_str().ok()).is_some_and(|cookies|
             cookies.split(';').any(|c| c.trim().strip_prefix("AVS=").is_some_and(|v| !v.is_empty()))) {
             return Err(ReaderError::Authentication);
         }
+        Ok(())
+    }
+
+    pub fn toggle_like(&self, album_id: u64) -> Result<(), ReaderError> {
+        if !self.authenticated || album_id == 0 {
+            return Err(ReaderError::Authentication);
+        }
+        let id = album_id.to_string();
+        let (response, _) = self.api_request("like", &[], false, Some(&[("id", &id)]))?;
+        let value: Value = serde_json::from_slice(&read_body(response, API_RESPONSE_LIMIT)?)
+            .map_err(|_| ReaderError::Response)?;
+        let code = value["code"].as_u64()
+            .or_else(|| value["code"].as_str()?.parse().ok()).ok_or(ReaderError::Response)?;
+        if code != 200 { return Err(ReaderError::Service(code)); }
+        if value["status"] == "error" { return Err(ReaderError::Response); }
         Ok(())
     }
 
@@ -1589,6 +1613,38 @@ mod tests {
     }
 
     #[test]
+    fn like_requires_session_and_checks_service_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}/", listener.local_addr().unwrap());
+        let guest = ReaderClient::new(&origin, &origin, None).unwrap();
+        assert!(matches!(guest.toggle_like(7), Err(ReaderError::Authentication)));
+        let session = AccountSession {
+            cookie_jar: None, uid: 1, username: "fixture".into(),
+            origin: origin.clone(), cookies: "AVS=fixture".into(),
+        };
+        let client = ReaderClient::with_session(&origin, &origin, None, Some(&session)).unwrap();
+        let server = thread::spawn(move || {
+            for body in [r#"{"code":200}"#, r#"{"code":200,"status":"error"}"#] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /like "));
+                for line in reader.by_ref().lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                let mut form = [0; 4];
+                reader.read_exact(&mut form).unwrap();
+                assert_eq!(&form, b"id=7");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        client.toggle_like(7).unwrap();
+        assert!(matches!(client.toggle_like(7), Err(ReaderError::Response)));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn stored_session_is_only_restored_on_its_original_api_origin() {
         let session = AccountSession {
             cookie_jar: None,
@@ -2265,10 +2321,24 @@ mod tests {
 
     #[test]
     fn fresh_login_discards_anonymous_avs_and_restores_server_cookie() {
+        restored_login_check(0);
+    }
+
+    #[test]
+    fn restored_login_survives_one_http_401() {
+        restored_login_check(1);
+    }
+
+    #[test]
+    fn restored_login_rejects_repeated_http_401() {
+        restored_login_check(2);
+    }
+
+    fn restored_login_check(rejections: usize) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            for step in 0..3 {
+            for step in 0..(3 + rejections).min(4) {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&mut socket);
                 let mut first = String::new();
@@ -2297,6 +2367,10 @@ mod tests {
                         assert!(first.starts_with("GET /favorite?"));
                         assert_eq!(cookie.split("; ").filter(|c| c.starts_with("AVS=")).collect::<Vec<_>>(), ["AVS=valid"]);
                         assert!(cookie.contains("site=keep"));
+                        if step < 2 + rejections {
+                            write!(socket, "HTTP/1.1 401 Unauthorized\r\nSet-Cookie: AVS=anonymous; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            continue;
+                        }
                         (r#"{"list":[],"total":0}"#, "")
                     }
                 };
@@ -2310,7 +2384,12 @@ mod tests {
         let serialized = serde_json::to_string(&session).unwrap();
         assert!(serialized.to_lowercase().contains("max-age=604800"));
         let restored = serde_json::from_str(&serialized).unwrap();
-        ReaderClient::with_session(&origin, &origin, None, Some(&restored)).unwrap().validate_session().unwrap();
+        let result = ReaderClient::with_session(&origin, &origin, None, Some(&restored)).unwrap().validate_session();
+        if rejections == 2 {
+            assert!(matches!(result, Err(ReaderError::Http(401))));
+        } else {
+            result.unwrap();
+        }
         server.join().unwrap();
     }
 

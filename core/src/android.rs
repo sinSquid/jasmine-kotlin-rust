@@ -109,6 +109,7 @@ enum Operation {
         password: String,
     },
     ValidateSession,
+    ToggleLike { id: u64 },
     ToggleFavorite {
         id: u64,
     },
@@ -240,6 +241,10 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
         Operation::ValidateSession => {
             client.validate_session().map_err(DispatchError::Api)?;
             Ok(json!({"valid": true}))
+        }
+        Operation::ToggleLike { id } => {
+            client.toggle_like(id).map_err(DispatchError::Api)?;
+            Ok(json!({"success": true}))
         }
         Operation::ToggleFavorite { id } => {
             Ok(json!({"favorite": client.toggle_favorite(id).map_err(DispatchError::Api)?}))
