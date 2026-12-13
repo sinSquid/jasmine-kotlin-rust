@@ -5,6 +5,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Slider
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.Color
@@ -167,6 +171,7 @@ private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, 
 }
 
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (DisplaySettings) -> Unit) {
     val fixed = value.fixedMargin
@@ -194,11 +199,30 @@ private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (
     }
     val label = if (fixed) "左右各 ${value.marginDp} dp" else "左右各 ${value.marginPercent}%"
     Row(verticalAlignment = Alignment.CenterVertically) {
+        val colors = MaterialTheme.colorScheme
+        val active = if (enabled) colors.primary else colors.onSurface.copy(alpha = 0.38f)
+        val inactive = colors.outlineVariant
         Slider(value = if (fixed) value.marginDp / 2f else value.marginPercent.toFloat(),
             onValueChange = { change(if (fixed) value.copy(marginDp = it.roundToInt() * 2)
                 else value.copy(marginPercent = it.roundToInt())) },
             valueRange = 0f..(if (fixed) 10f else 5f), steps = if (fixed) 9 else 4,
-            enabled = enabled, modifier = Modifier.weight(1f).semantics { contentDescription = "两侧留白"; stateDescription = label })
+            thumb = { Box(Modifier.size(14.dp).background(active, CircleShape)) },
+            track = { state ->
+                Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+                    val rtl = layoutDirection == LayoutDirection.Rtl
+                    fun point(fraction: Float) = Offset(size.width * (if (rtl) 1f - fraction else fraction), center.y)
+                    val fraction = state.value / state.valueRange.endInclusive
+                    drawLine(inactive, point(0f), point(1f), size.height, StrokeCap.Round)
+                    drawLine(active, point(0f), point(fraction), size.height, StrokeCap.Round)
+                    for (i in 0..state.steps + 1) {
+                        val tick = i.toFloat() / (state.steps + 1)
+                        drawCircle(if (tick <= fraction) colors.onPrimary else colors.onSurfaceVariant,
+                            1.dp.toPx(), point(tick))
+                    }
+                }
+            },
+            enabled = enabled, modifier = Modifier.weight(1f).height(48.dp)
+                .semantics { contentDescription = "两侧留白"; stateDescription = label })
         Text(label, Modifier.width(96.dp), style = MaterialTheme.typography.labelMedium,
             textAlign = androidx.compose.ui.text.style.TextAlign.End)
     }
