@@ -121,6 +121,7 @@ internal fun AlbumScreen(
 ) {
     val colors = MaterialTheme.colorScheme
     var expanded by remember(album.id) { mutableStateOf(false) }
+    var expandedTerms by rememberSaveable(album.id) { mutableStateOf(emptyList<String>()) }
     var canExpand by remember(album.id) { mutableStateOf(false) }
     var selectedTab by rememberSaveable(album.id) { mutableStateOf(0) }
     val detailTab = if (selectedTab == 2 && album.authors.isEmpty()) 3 else selectedTab
@@ -289,7 +290,9 @@ internal fun AlbumScreen(
                         downloadRequest = false to selectedChapters
                     }
                 }
-                AlbumTerms(album, enabled && !posting, onSearchTerm)
+                AlbumTerms(album, enabled && !posting, expandedTerms, { label ->
+                    expandedTerms = if (label in expandedTerms) expandedTerms - label else expandedTerms + label
+                }, onSearchTerm)
             }
         }
         if (album.description.isNotBlank()) item {
@@ -515,7 +518,7 @@ internal fun AlbumScreen(
 @Composable
 private fun AlbumSearchTerms(
     terms: List<String>, separator: String, style: TextStyle, enabled: Boolean,
-    maxLines: Int = Int.MAX_VALUE, overflowed: (Boolean) -> Unit = {}, onSearch: (String) -> Unit,
+    maxLines: Int = Int.MAX_VALUE, onSearch: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val link = TextLinkStyles(style = SpanStyle(color = colors.primary),
@@ -528,8 +531,7 @@ private fun AlbumSearchTerms(
             } else append(term)
         }
     }
-    Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
-        onTextLayout = { overflowed(it.hasVisualOverflow) })
+    Text(text, color = colors.onSurfaceVariant, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -652,20 +654,29 @@ private fun ExpandDetail(label: String, open: Boolean, toggle: () -> Unit) {
 }
 
 @Composable
-private fun AlbumTerms(album: Album, enabled: Boolean, search: (String, Int) -> Unit) {
+private fun AlbumTerms(album: Album, enabled: Boolean, expanded: List<String>, toggle: (String) -> Unit,
+    search: (String, Int) -> Unit) {
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 26.sp)
+    val separator = "    "
     @Composable
     fun Group(label: String, values: List<String>, field: Int) {
         if (values.isEmpty()) return
-        var open by rememberSaveable(album.id, label) { mutableStateOf(false) }
-        var overflow by remember(album.id, label) { mutableStateOf(false) }
+        val open = label in expanded
+        val terms = remember(values) { values.joinToString(separator) }
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.width(36.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Box(Modifier.weight(1f)) {
-                AlbumSearchTerms(values, "    ", MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 26.sp),
-                    enabled, maxLines = if (open) Int.MAX_VALUE else 1,
-                    overflowed = { if (!open) overflow = it }) { search(it, field) }
+            BoxWithConstraints(Modifier.weight(1f)) {
+                val overflow = measurer.measure(terms, style, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    constraints = androidx.compose.ui.unit.Constraints(maxWidth = constraints.maxWidth)).hasVisualOverflow
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        AlbumSearchTerms(values, separator, style, enabled,
+                            maxLines = if (open) Int.MAX_VALUE else 1) { search(it, field) }
+                    }
+                    if (overflow) ExpandDetail(label, open) { toggle(label) }
+                }
             }
-            if (open || overflow) ExpandDetail(label, open) { open = !open }
         }
     }
     Group("标签", album.tags, 3)
