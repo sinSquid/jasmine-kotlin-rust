@@ -16,6 +16,12 @@ import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
@@ -80,31 +86,9 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         changed()
     }
 
-    fun importCompleted(key: DownloadKey, title: String, pages: List<PageLocation>) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.insertOrThrow("downloads", null, values(key).apply {
-                put("created", System.currentTimeMillis())
-                put("album_title", title)
-                put("chapter_title", title)
-                put("total", pages.size)
-                put("state", "ready")
-            })
-            for ((index, location) in pages.withIndex()) {
-                db.insertOrThrow("download_pages", null, values(key).apply {
-                    put("page", index)
-                    put("path", location.file.absolutePath)
-                    put("width", location.width)
-                    put("height", location.height)
-                })
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        changed()
-    }
+    @OptIn(FlowPreview::class)
+    fun observe(account: Long) = merge(changes, pageChanges.drop(1).sample(250L))
+        .conflate().map { withContext(Dispatchers.IO) { list(account) } }
 
     fun list(account: Long): List<DownloadEntry> = readableDatabase.rawQuery(
         """SELECT d.album, d.chapter, d.album_title, d.chapter_title, d.total, d.state,
@@ -129,6 +113,10 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     ).use { cursor ->
         buildList { while (cursor.moveToNext()) add(DownloadKey(account, album, cursor.getLong(0))) }
     }
+
+    fun currentState(key: DownloadKey): String? = readableDatabase.query(
+        "downloads", arrayOf("state"), match, key.arguments(), null, null, null,
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
 
     fun isPending(key: DownloadKey): Boolean = readableDatabase.query(
         "downloads", arrayOf("state"), "$match AND state IN ('queued','running')",
@@ -171,7 +159,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
             put("width", location.width)
             put("height", location.height)
         }, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
-        changed()
+        pageChanges.update { it + 1 }
     }
 
     fun pages(key: DownloadKey): Map<Int, PageLocation> = readableDatabase.query(
@@ -196,12 +184,12 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
 
     fun delete(key: DownloadKey, root: File) {
         val album = root.resolve(key.account.toString()).resolve(key.album.toString()).canonicalFile
-        check(album.toPath().startsWith(root.canonicalFile.toPath()))
+        check(album.isWithin(root))
         val chapter = album.resolve(key.chapter.toString())
         if (chapter.exists()) check(chapter.deleteRecursively())
         for (location in pages(key).values) {
             val file = location.file.canonicalFile
-            if (file.toPath().startsWith(album.toPath()) && file.isFile) check(file.delete())
+            if (file.isWithin(album) && file.isFile) check(file.delete())
         }
         if (album.list()?.isEmpty() == true) album.delete()
 
@@ -233,6 +221,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     companion object {
         private const val match = "account=? AND album=? AND chapter=?"
         val changes = MutableStateFlow(0L)
+        private val pageChanges = MutableStateFlow(0L)
         private fun changed() { changes.update { it + 1 } }
     }
 }
@@ -267,8 +256,8 @@ internal class OfflineDownloads(
             // Cancel first, then wait for the in-flight page writer before persisting pause.
             workManager.cancelUniqueWork(key.workName).result.get()
             chapterLock(key).withLock {
-                val entry = store.list(key.account).firstOrNull { it.key == key }
-                if (entry != null && entry.state != "ready") store.state(key, "paused")
+                val state = store.currentState(key)
+                if (state != null && state != "ready") store.state(key, "paused")
             }
         }
     }
@@ -281,8 +270,8 @@ internal class OfflineDownloads(
         for (key in keys) {
             workManager.cancelUniqueWork(key.workName).result.get()
             chapterLock(key).withLock {
-                val entry = store.list(key.account).firstOrNull { it.key == key }
-                if (entry != null && entry.state != "ready") store.delete(key, offlineRoot)
+                val state = store.currentState(key)
+                if (state != null && state != "ready") store.delete(key, offlineRoot)
             }
         }
     }

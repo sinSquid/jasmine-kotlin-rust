@@ -1,5 +1,5 @@
 use crate::reader::{
-    AccountSession, CatalogFilter, Chapter, DEFAULT_API, DEFAULT_IMAGES, DiscussionSession,
+    AccountSession, CatalogFilter, PageTarget, DEFAULT_API, DEFAULT_IMAGES, DiscussionSession,
     FolderMutation, ReaderClient, ReaderError, RouteKind,
 };
 use crate::reader::api_timing::RequestTiming;
@@ -72,6 +72,7 @@ struct Request {
     images: Option<String>,
     proxy: Option<String>,
     session: Option<AccountSession>,
+    cache_only_retry_after: Option<String>,
     #[serde(flatten)]
     operation: Operation,
 }
@@ -79,7 +80,7 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 enum Operation {
-    ProbeRoute { kind: RouteKind },
+    ProbeRoute { kind: RouteKind, scratch: String },
     RefreshRoutes,
     WeeklyOptions,
     CatalogDirectory,
@@ -134,8 +135,7 @@ enum Operation {
         chapter: u64,
     },
     Page {
-        chapter: Chapter,
-        index: usize,
+        target: PageTarget,
         cache: String,
     },
 }
@@ -144,11 +144,11 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
     let api = request.api.as_deref().unwrap_or(DEFAULT_API);
     let images = request.images.as_deref().unwrap_or(DEFAULT_IMAGES);
     // Route checks can target a different origin and must never use the account cookie jar.
-    match request.operation {
-        Operation::ProbeRoute { kind } => {
+    match &request.operation {
+        Operation::ProbeRoute { kind, scratch } => {
             let client = ReaderClient::new(api, images, request.proxy.as_deref())
                 .map_err(DispatchError::Api)?;
-            return serde_json::to_value(client.probe_route(kind).map_err(DispatchError::Api)?)
+            return serde_json::to_value(client.probe_route(*kind, Path::new(scratch)).map_err(DispatchError::Api)?)
                 .map_err(|_| "invalid reader response".into());
         }
         Operation::RefreshRoutes => {
@@ -263,10 +263,10 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             serde_json::to_value(client.album(id).map_err(DispatchError::Api)?)
         }
         Operation::Cover { id, cache } => Ok(
-            json!({"path": client.cover(id, Path::new(&cache)).map_err(DispatchError::Api)?}),
+            json!({"path": client.cover(id, Path::new(&cache), request.cache_only_retry_after.as_deref()).map_err(DispatchError::Api)?}),
         ),
         Operation::Avatar { name, cache } => Ok(
-            json!({"path": client.avatar(&name, Path::new(&cache)).map_err(DispatchError::Api)?}),
+            json!({"path": client.avatar(&name, Path::new(&cache), request.cache_only_retry_after.as_deref()).map_err(DispatchError::Api)?}),
         ),
         Operation::Chapter { album, chapter } => serde_json::to_value(
             client
@@ -274,12 +274,11 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
                 .map_err(DispatchError::Api)?,
         ),
         Operation::Page {
-            chapter,
-            index,
+            target,
             cache,
         } => serde_json::to_value(
             client
-                .page_file(&chapter, index, Path::new(&cache))
+                .page_target_file(&target, Path::new(&cache), request.cache_only_retry_after.as_deref())
                 .map_err(DispatchError::Api)?,
         ),
     };

@@ -11,7 +11,9 @@ use reqwest::{Proxy, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read, Seek};
+#[cfg(test)]
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 mod resources;
@@ -122,6 +124,15 @@ pub struct Chapter {
     pages: Vec<String>,
     scramble_id: u64,
 }
+
+#[derive(Deserialize)]
+pub struct PageTarget {
+    album_id: u64,
+    chapter_id: u64,
+    scramble_id: u64,
+    name: String,
+}
+
 
 #[derive(Debug, Serialize)]
 pub struct Album {
@@ -746,21 +757,21 @@ impl ReaderClient {
         })
     }
 
-    pub fn cover(&self, album: u64, directory: &Path) -> Result<PathBuf, ReaderError> {
+    pub fn cover(&self, album: u64, directory: &Path, retry_after: Option<&str>) -> Result<PathBuf, ReaderError> {
         if album == 0 {
             return Err(ReaderError::Chapter);
         }
-        self.artwork("albums", &format!("{album}_3x4.jpg"), directory)
+        self.artwork("albums", &format!("{album}_3x4.jpg"), directory, retry_after)
     }
 
-    pub fn avatar(&self, name: &str, directory: &Path) -> Result<PathBuf, ReaderError> {
+    pub fn avatar(&self, name: &str, directory: &Path, retry_after: Option<&str>) -> Result<PathBuf, ReaderError> {
         if !valid_image_name(name) {
             return Err(ReaderError::Image);
         }
-        self.artwork("users", name, directory)
+        self.artwork("users", name, directory, retry_after)
     }
 
-    fn artwork(&self, kind: &str, name: &str, directory: &Path) -> Result<PathBuf, ReaderError> {
+    fn artwork(&self, kind: &str, name: &str, directory: &Path, retry_after: Option<&str>) -> Result<PathBuf, ReaderError> {
         let root = directory.join(kind);
         let path = root.join(name);
         let file_lock = resources::cache_file(&path);
@@ -768,21 +779,17 @@ impl ReaderClient {
         if path.is_file() {
             return Ok(path);
         }
+        check_image_network(retry_after)?;
         let url = self
             .image_origin
             .join(&format!("media/{kind}/{name}"))
             .map_err(|_| ReaderError::Configuration)?;
-        let bytes = read_body(
-            self.send_bound(self.http.get(url).header("Referer", self.api_origin.as_str()))?,
-            4 * 1024 * 1024,
-        )?;
-        let (width, height) = checked_dimensions(ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?)?;
-        let _budget = ImageBudget::acquire(u64::from(width) * u64::from(height) * 12);
-        image::load_from_memory(&bytes).map_err(|_| ReaderError::Image)?;
+        let response = self.send_bound(self.http.get(url).header("Referer", self.api_origin.as_str()))?;
         fs::create_dir_all(&root)?;
         let mut temporary = NamedTempFile::new_in(root)?;
-        use std::io::Write;
-        temporary.write_all(&bytes)?;
+        copy_image_body(response, 4 * 1024 * 1024, temporary.as_file_mut())?;
+        temporary.as_file_mut().rewind()?;
+        decode_image(io::BufReader::new(temporary.as_file_mut()))?;
         temporary.persist(&path).map_err(|error| error.error)?;
         Ok(path)
     }
@@ -837,19 +844,24 @@ impl ReaderClient {
         Ok(())
     }
 
-    pub fn page_file(
-        &self,
-        chapter: &Chapter,
-        index: usize,
-        cache: &Path,
-    ) -> Result<PageFile, ReaderError> {
+    pub fn page_file(&self, chapter: &Chapter, index: usize, cache: &Path) -> Result<PageFile, ReaderError> {
         let name = chapter.pages.get(index).ok_or(ReaderError::PageIndex)?;
-        if chapter.album_id == 0 || chapter.chapter_id == 0 || !valid_image_name(name) {
+        self.page_target_file(
+            &PageTarget {
+                album_id: chapter.album_id, chapter_id: chapter.chapter_id,
+                scramble_id: chapter.scramble_id, name: name.clone(),
+            }, cache, None,
+        )
+    }
+
+    pub fn page_target_file(&self, page: &PageTarget, cache: &Path, retry_after: Option<&str>) -> Result<PageFile, ReaderError> {
+        let name = &page.name;
+        if page.album_id == 0 || page.chapter_id == 0 || !valid_image_name(name) {
             return Err(ReaderError::Chapter);
         }
-        let chapter_id = chapter.chapter_id.to_string();
-        let directory = cache.join(chapter.album_id.to_string()).join(&chapter_id);
-        let path = directory.join(format!("{}-{name}.png", chapter.scramble_id));
+        let chapter_id = page.chapter_id.to_string();
+        let directory = cache.join(page.album_id.to_string()).join(&chapter_id);
+        let path = directory.join(format!("{}-{name}.png", page.scramble_id));
         let file_lock = resources::cache_file(&path);
         let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(file) = File::open(&path)
@@ -865,6 +877,7 @@ impl ReaderClient {
             });
         }
 
+        check_image_network(retry_after)?;
         let mut url = self.image_origin.clone();
         url.path_segments_mut()
             .map_err(|_| ReaderError::Configuration)?
@@ -873,12 +886,13 @@ impl ReaderClient {
             .header("Accept", "image/*")
             .header("Referer", self.api_origin.as_str())
             .header("X-Requested-With", "com.JMComic3.app"))?;
-        let bytes = read_body(response, IMAGE_RESPONSE_LIMIT)?;
+        fs::create_dir_all(cache)?;
+        let mut body = tempfile::tempfile_in(cache)?;
+        copy_image_body(response, IMAGE_RESPONSE_LIMIT, &mut body)?;
+        body.rewind()?;
         let stem = name.rsplit_once('.').ok_or(ReaderError::Chapter)?.0;
-        let strips = strip_count(chapter.scramble_id, chapter.chapter_id, stem);
-        let (width, height) = checked_dimensions(ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?)?;
-        let _budget = ImageBudget::acquire(u64::from(width) * u64::from(height) * 12);
-        let image = restore_image(&bytes, strips)?;
+        let strips = strip_count(page.scramble_id, page.chapter_id, stem);
+        let (image, _budget) = restore_sampled_image(io::BufReader::new(body), strips)?;
 
         fs::create_dir_all(&directory)?;
         let mut temporary = NamedTempFile::new_in(&directory)?;
@@ -1026,7 +1040,26 @@ fn read_discussion_body(response: Response) -> Result<Vec<u8>, ReaderError> {
     read_body(response, API_RESPONSE_LIMIT)
 }
 
+fn check_image_network(retry_after: Option<&str>) -> Result<(), ReaderError> {
+    if let Some(seconds) = retry_after {
+        return Err(ReaderError::RateLimited(Some(seconds.to_owned())));
+    }
+    Ok(())
+}
+
 fn read_body(response: Response, limit: u64) -> Result<Vec<u8>, ReaderError> {
+    let mut bytes = Vec::new();
+    copy_body(response, limit, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn copy_image_body(response: Response, limit: u64, output: &mut impl io::Write) -> Result<(), ReaderError> {
+    // Compressed images spill to disk. Release the transfer reservation before reserving decode memory.
+    let _transfer = ImageBudget::acquire(256 * 1024);
+    copy_body(response, limit, output)
+}
+
+fn copy_body(response: Response, limit: u64, output: &mut impl io::Write) -> Result<(), ReaderError> {
     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = response
             .headers()
@@ -1045,8 +1078,7 @@ fn read_body(response: Response, limit: u64) -> Result<Vec<u8>, ReaderError> {
     {
         return Err(ReaderError::ResponseTooLarge);
     }
-    let mut bytes = Vec::new();
-    measure_http(|| response.take(limit + 1).read_to_end(&mut bytes))
+    let bytes = measure_http(|| io::copy(&mut response.take(limit + 1), output))
         .map_err(|error| {
             let timed_out = error.kind() == io::ErrorKind::TimedOut
                 || error.get_ref()
@@ -1058,10 +1090,10 @@ fn read_body(response: Response, limit: u64) -> Result<Vec<u8>, ReaderError> {
                 ReaderError::ResponseBody(error)
             }
         })?;
-    if bytes.len() as u64 > limit {
+    if bytes > limit {
         return Err(ReaderError::ResponseTooLarge);
     }
-    Ok(bytes)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1339,39 +1371,67 @@ fn checked_dimensions(
     Ok((width, height))
 }
 
-fn restore_image(bytes: &[u8], strips: u32) -> Result<DynamicImage, ReaderError> {
-    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+fn decode_image(mut source: impl io::BufRead + io::Seek) -> Result<(DynamicImage, ImageBudget), ReaderError> {
+    let reader = ImageReader::new(&mut source).with_guessed_format()?;
     let format = reader.format().ok_or(ReaderError::Image)?;
     let (width, height) = checked_dimensions(reader)?;
-    let image = ImageReader::with_format(Cursor::new(bytes), format)
-        .decode()
-        .map_err(|_| ReaderError::Image)?;
+    source.rewind()?;
+    let budget = ImageBudget::acquire(u64::from(width) * u64::from(height) * 12);
+    let image = ImageReader::with_format(source, format).decode().map_err(|_| ReaderError::Image)?;
+    Ok((image, budget))
+}
+
+#[cfg(test)]
+fn restore_image(bytes: &[u8], strips: u32) -> Result<DynamicImage, ReaderError> {
+    restore_sampled_image(Cursor::new(bytes), strips).map(|(image, _)| image)
+}
+
+fn restore_sampled_image(source: impl io::BufRead + io::Seek, strips: u32) -> Result<(DynamicImage, ImageBudget), ReaderError> {
+    let (image, budget) = decode_image(source)?;
+    let (width, height) = (image.width(), image.height());
     if strips == 0 {
-        return Ok(image);
+        return Ok((image, budget));
     }
     if strips > height {
         return Err(ReaderError::Image);
     }
 
-    let input = image.into_rgb8().into_raw();
-    let mut output = vec![0; input.len()];
+    let mut pixels = image.into_rgb8().into_raw();
     let stride = width as usize * 3;
     let strip_height = height / strips;
     let remainder = height % strips;
-    for strip in 0..strips {
-        let source = (height - strip_height * (strip + 1) - remainder) as usize * stride;
-        let (destination, rows) = if strip == 0 {
-            (0, strip_height + remainder)
+    // Reorder rows by following the permutation cycles. One row of scratch space
+    // replaces a second decoded image, including when the first strip is taller.
+    let destination = |row: usize| {
+        let row = row as u32;
+        if row >= height - strip_height - remainder {
+            (row - (height - strip_height - remainder)) as usize
         } else {
-            (strip_height * strip + remainder, strip_height)
-        };
-        let destination = destination as usize * stride;
-        let bytes = rows as usize * stride;
-        output[destination..destination + bytes].copy_from_slice(&input[source..source + bytes]);
+            let strip = (height - remainder - 1 - row) / strip_height;
+            let start = height - strip_height * (strip + 1) - remainder;
+            (strip_height * strip + remainder + row - start) as usize
+        }
+    };
+    let mut visited = vec![false; height as usize];
+    let mut scratch = vec![0; stride];
+    for start in 0..height as usize {
+        if visited[start] {
+            continue;
+        }
+        scratch.copy_from_slice(&pixels[start * stride..(start + 1) * stride]);
+        let mut row = start;
+        loop {
+            visited[row] = true;
+            row = destination(row);
+            scratch.swap_with_slice(&mut pixels[row * stride..(row + 1) * stride]);
+            if row == start {
+                break;
+            }
+        }
     }
-    Ok(DynamicImage::ImageRgb8(
-        RgbImage::from_raw(width, height, output).ok_or(ReaderError::Image)?,
-    ))
+    Ok((DynamicImage::ImageRgb8(
+        RgbImage::from_raw(width, height, pixels).ok_or(ReaderError::Image)?,
+    ), budget))
 }
 
 #[cfg(test)]
@@ -2054,7 +2114,7 @@ mod tests {
                 }
             });
             let client = ReaderClient::new(&origin, &origin, None).unwrap();
-            let result = client.probe_route(if api { RouteKind::Api } else { RouteKind::Images });
+            let result = client.probe_route(if api { RouteKind::Api } else { RouteKind::Images }, tempfile::tempdir().unwrap().path());
             assert_eq!(result.is_ok(), succeeds);
             if status == 429 { assert!(matches!(result, Err(ReaderError::RateLimited(Some(v))) if v == "30")); }
             server.join().unwrap();

@@ -366,7 +366,7 @@ internal fun AlbumScreen(
             }
         })
     }) { footerHeight ->
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize()) {
             LazyColumn(
                 state = chapterListState,
                 modifier = Modifier.fillMaxSize(),

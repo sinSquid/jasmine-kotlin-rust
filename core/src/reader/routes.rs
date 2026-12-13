@@ -5,6 +5,7 @@ use super::{
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::{Seek, Write};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_API: &str = "https://www.cdngwc.net";
@@ -17,7 +18,7 @@ const API_DIRECTORY_MIRRORS: [&str; 3] = [
 const DIRECTORY_KEY: &str = "diosfjckwpqpdfjkvnqQjsik";
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(4);
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteKind {
     Api,
@@ -63,7 +64,7 @@ impl ReaderClient {
         RouteDirectory { api, images }
     }
 
-    pub fn probe_route(&self, kind: RouteKind) -> Result<ConnectionStatus, ReaderError> {
+    pub fn probe_route(&self, kind: RouteKind, scratch: &std::path::Path) -> Result<ConnectionStatus, ReaderError> {
         let start = Instant::now();
         let (mut response, stamp) = match kind {
             RouteKind::Api => {
@@ -96,30 +97,27 @@ impl ReaderClient {
         let mut first = [0; 1];
         std::io::Read::read_exact(&mut response, &mut first)?;
         let first_byte_ms = start.elapsed().as_millis() as u64;
-        let mut bytes = Vec::from(first);
-        let limit = if stamp.is_some() { API_RESPONSE_LIMIT } else { super::IMAGE_RESPONSE_LIMIT };
-        bytes.extend(read_body(response, limit - 1)?);
-        let milliseconds = start.elapsed().as_millis() as u64;
-        if let Some(stamp) = stamp {
-            let payload = api_data(&bytes, &stamp)?;
-            if !payload
-                .get("content")
-                .or_else(|| payload.get("list"))
-                .is_some_and(Value::is_array)
-            {
+        let (milliseconds, payload) = if let Some(stamp) = stamp {
+            let mut bytes = Vec::from(first);
+            super::copy_body(response, API_RESPONSE_LIMIT - 1, &mut bytes)?;
+            (start.elapsed().as_millis() as u64, Some(api_data(&bytes, &stamp)?))
+        } else {
+            std::fs::create_dir_all(scratch)?;
+            let mut body = tempfile::tempfile_in(scratch)?;
+            body.write_all(&first)?;
+            super::copy_image_body(response, super::IMAGE_RESPONSE_LIMIT - 1, &mut body)?;
+            let finished = start.elapsed().as_millis() as u64;
+            body.rewind()?;
+            super::decode_image(std::io::BufReader::new(body))?;
+            (finished, None)
+        };
+        if let Some(payload) = payload {
+            if !payload.get("content").or_else(|| payload.get("list")).is_some_and(Value::is_array) {
                 return Err(ReaderError::Response);
             }
             let catalog: super::ApiCatalog =
                 serde_json::from_value(payload).map_err(|_| ReaderError::Response)?;
             catalog.into_page()?;
-        } else {
-            let reader =
-                image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
-            let (w, h) = reader.into_dimensions().map_err(|_| ReaderError::Image)?;
-            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > super::MAX_IMAGE_PIXELS {
-                return Err(ReaderError::Image);
-            }
-            image::load_from_memory(&bytes).map_err(|_| ReaderError::Image)?;
         }
         Ok(ConnectionStatus {
             milliseconds,
