@@ -28,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -54,6 +55,7 @@ internal fun <T> JasmineSelect(
     onExpandedChange: (Boolean) -> Unit = {},
     anchor: (@Composable (label: String, enabled: Boolean, onOpen: () -> Unit) -> Unit)? = null,
     spacing: JasmineSelectSpacing = JasmineSelectSpacing.Normal,
+    alignEnd: Boolean = false,
     onSelect: (T) -> Unit,
 ) {
     var localExpanded by remember { mutableStateOf(false) }
@@ -77,7 +79,8 @@ internal fun <T> JasmineSelect(
         if (!canOpen && (expanded ?: localExpanded)) setExpanded(false)
     }
 
-    Box {
+    var anchorWidth by remember { mutableStateOf(0) }
+    Box(if (alignEnd) Modifier.onSizeChanged { anchorWidth = it.width } else Modifier) {
         val open = { setExpanded(true) }
         if (anchor != null) {
             anchor(label, canOpen, open)
@@ -100,6 +103,9 @@ internal fun <T> JasmineSelect(
             }
         }
         DropdownMenu(
+            offset = with(androidx.compose.ui.platform.LocalDensity.current) {
+                androidx.compose.ui.unit.DpOffset((anchorWidth.toDp() - width).coerceAtLeast(0.dp), 0.dp)
+            },
             expanded = canOpen && (expanded ?: localExpanded),
             onDismissRequest = { setExpanded(false) },
             // The Material menu owns scrolling, including when the keyboard reduces the viewport.
@@ -126,8 +132,10 @@ internal fun <T> JasmineSelect(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                        textAlign = if (alignEnd) androidx.compose.ui.text.style.TextAlign.End else null,
                         fontSize = if (dense) 14.sp else MaterialTheme.typography.bodyMedium.fontSize)
                     if (active) JasmineIcon(JasmineGlyph.Check, Modifier.size(18.dp), color = colors.primary)
+                    else if (alignEnd) Spacer(Modifier.size(18.dp))
                 }
             }
         }

@@ -5,9 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
@@ -58,22 +57,23 @@ internal data class DisplaySettings(
     val showPageNumber: Boolean = true,
     val thumbnails: Boolean = true,
     val doubleTap: Boolean = true,
-    val onlineScreens: Int = 1,
-    val offlineScreens: Int = 1,
+    val preloadCount: Int = 4,
     val fixedMargin: Boolean = false,
     val marginPercent: Int = 0,
     val marginDp: Int = 0,
     val backdrop: ReaderBackground = ReaderBackground.Gray,
+    val continuous: Boolean = true,
 ) {
     fun encode(): String = JSONObject().put("theme", theme.name).put("layout", layout.name)
         .put("direction", direction.name).put("startup", startupImage).put("showPageNumber", showPageNumber)
+        .put("continuous", continuous)
         .put("thumbnails", thumbnails).put("doubleTap", doubleTap)
         .put("fixedMargin", fixedMargin).put("marginPercent", marginPercent)
         .put("marginDp", marginDp).put("backdrop", backdrop.name)
-        .put("onlineScreens", onlineScreens).put("offlineScreens", offlineScreens).toString()
+        .put("preloadCount", preloadCount).toString()
 
     companion object {
-        val screenOptions = listOf(1, 3, 5, 8)
+        val preloadOptions = listOf(0, 2, 4, 8, 12, 16)
         const val key = "display"
         fun decode(raw: String?): DisplaySettings = runCatching {
             val json = JSONObject(raw ?: "{}")
@@ -84,12 +84,12 @@ internal data class DisplaySettings(
                 json.optString("startup").takeIf { it.isNotBlank() },
                 json.optBoolean("showPageNumber", true),
                 json.optBoolean("thumbnails", true), json.optBoolean("doubleTap", true),
-                json.optInt("onlineScreens").takeIf { it in screenOptions } ?: 1,
-                json.optInt("offlineScreens").takeIf { it in screenOptions } ?: 1,
+                json.optInt("preloadCount", 4).takeIf { it in preloadOptions } ?: 4,
                 json.optBoolean("fixedMargin", false),
-                json.optInt("marginPercent", 0).coerceIn(0, 10),
-                json.optInt("marginDp", 0).coerceIn(0, 40) / 2 * 2,
+                json.optInt("marginPercent", 0).coerceIn(0, 5),
+                json.optInt("marginDp", 0).coerceIn(0, 20) / 2 * 2,
                 ReaderBackground.entries.firstOrNull { it.name == json.optString("backdrop") } ?: ReaderBackground.Gray,
+                json.optBoolean("continuous", true),
             )
         }.getOrDefault(DisplaySettings())
     }
@@ -108,7 +108,7 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, inReader: Boolean, cl
         onDismissRequest = close,
         inWindow = inReader,
         settingsWidth = true,
-        maxHeight = ModalSize.Fraction(0.80f),
+        maxHeight = ModalSize.Fraction(0.75f),
         toast = toast,
         dismissEnabled = !busy,
         scrollable = true,
@@ -133,25 +133,25 @@ internal fun DisplaySettingsDialog(saved: DisplaySettings, inReader: Boolean, cl
         Text("阅读与操作", style = MaterialTheme.typography.labelLarge)
         PreferenceSelect("阅读模式", ReaderLayout.entries.map { it to it.label }, option.layout, !busy) { option = option.copy(layout = it) }
         PreferenceSelect("阅读方向", ReaderDirection.entries.map { it to it.label }, option.direction, !busy) { option = option.copy(direction = it) }
+        ReaderSwitch("跨章节连续阅读", option.continuous, !busy) { option = option.copy(continuous = it) }
         ReaderSwitch("显示阅读进度", option.showPageNumber, !busy) { option = option.copy(showPageNumber = it) }
         ReaderSwitch("显示缩略图条", option.thumbnails, !busy) { option = option.copy(thumbnails = it) }
         ReaderSwitch("双击放大与还原", option.doubleTap, !busy) { option = option.copy(doubleTap = it) }
         ReaderAppearance(option, !busy) { option = it }
-        Text("图片预载", style = MaterialTheme.typography.labelLarge)
-        SettingsNumberSelect("在线预载距离", DisplaySettings.screenOptions, option.onlineScreens, !busy, "屏", false) {
-            option = option.copy(onlineScreens = it)
-        }
-        SettingsNumberSelect("本地预载距离", DisplaySettings.screenOptions, option.offlineScreens, !busy, "屏", false) {
-            option = option.copy(offlineScreens = it)
+        PreferenceSelect("预加载", DisplaySettings.preloadOptions.map { it to if (it == 0) "关闭" else "$it 张" },
+            option.preloadCount, !busy, JasmineSelectSpacing.Dense) {
+            option = option.copy(preloadCount = it)
         }
     }
 }
 
 
 @Composable
-private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, value: T, enabled: Boolean, choose: (T) -> Unit) {
+private fun <T> PreferenceSelect(title: String, options: List<Pair<T, String>>, value: T, enabled: Boolean,
+    spacing: JasmineSelectSpacing = JasmineSelectSpacing.Normal, choose: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     JasmineSelect(options, value, enabled = enabled, expanded = open, onExpandedChange = { open = it },
+        spacing = spacing, alignEnd = true,
         anchor = { current, canOpen, toggle ->
             val colors = MaterialTheme.colorScheme
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -172,11 +172,23 @@ private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (
     val fixed = value.fixedMargin
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("两侧留白", Modifier.weight(1f))
-        SingleChoiceSegmentedButtonRow {
-            listOf("百分比", "固定值").forEachIndexed { index, label ->
-                SegmentedButton(selected = fixed == (index == 1), enabled = enabled,
-                    onClick = { change(value.copy(fixedMargin = index == 1)) },
-                    shape = SegmentedButtonDefaults.itemShape(index, 2), icon = {}) { Text(label) }
+        val colors = MaterialTheme.colorScheme
+        Box(Modifier.width(192.dp).height(48.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxWidth().height(32.dp).background(colors.surfaceContainerHighest, CircleShape))
+            Row(Modifier.fillMaxSize().selectableGroup()) {
+                listOf("百分比", "固定值").forEachIndexed { index, label ->
+                    val active = fixed == (index == 1)
+                    Box(Modifier.weight(1f).fillMaxHeight().selectable(active, enabled = enabled,
+                        interactionSource = null, indication = null, role = Role.RadioButton,
+                        onClick = { change(value.copy(fixedMargin = index == 1)) }), contentAlignment = Alignment.Center) {
+                        Box(Modifier.fillMaxWidth().height(32.dp)
+                            .background(if (active) colors.primary else Color.Transparent, CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            Text(label, color = if (active) colors.onPrimary else colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
             }
         }
     }
@@ -185,7 +197,7 @@ private fun ReaderAppearance(value: DisplaySettings, enabled: Boolean, change: (
         Slider(value = if (fixed) value.marginDp / 2f else value.marginPercent.toFloat(),
             onValueChange = { change(if (fixed) value.copy(marginDp = it.roundToInt() * 2)
                 else value.copy(marginPercent = it.roundToInt())) },
-            valueRange = 0f..(if (fixed) 20f else 10f), steps = if (fixed) 19 else 9,
+            valueRange = 0f..(if (fixed) 10f else 5f), steps = if (fixed) 9 else 4,
             enabled = enabled, modifier = Modifier.weight(1f).semantics { contentDescription = "两侧留白"; stateDescription = label })
         Text(label, Modifier.width(96.dp), style = MaterialTheme.typography.labelMedium,
             textAlign = androidx.compose.ui.text.style.TextAlign.End)
