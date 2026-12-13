@@ -297,8 +297,8 @@ private fun DiscoverSearchContent(
     Column(Modifier.padding(start = jasmineGutter, top = 16.dp, end = jasmineGutter)) {
         SearchInput(input, { input = it.take(200) }, ::submit)
         Row(Modifier.height(40.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            JasmineSelect(catalogSearchFields, field, plain = true) { field = it }
-            JasmineSelect(catalogOrders, order, plain = true, spacing = JasmineSelectSpacing.Compact) { order = it }
+            JasmineSelect(catalogSearchFields, field, plain = true, spacing = JasmineSelectSpacing.Dense) { field = it }
+            JasmineSelect(catalogOrders, order, plain = true, spacing = JasmineSelectSpacing.Dense) { order = it }
         }
         val view = LocalView.current
         var spaceBelow by remember { mutableIntStateOf(0) }

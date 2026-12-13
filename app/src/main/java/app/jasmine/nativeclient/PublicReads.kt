@@ -40,10 +40,10 @@ internal object ApiRoutes {
         }
     }
 
-    @Synchronized fun choose(hosts: List<String>, endpoint: String): String? {
+    @Synchronized fun choose(hosts: List<String>, endpoint: String, preferSession: Boolean): String? {
         val now = SystemClock.elapsedRealtime()
-        val host = hosts.filter { (records[it to endpoint]?.until ?: 0) <= now }
-            .maxByOrNull { host ->
+        val available = hosts.filter { (records[it to endpoint]?.until ?: 0) <= now }
+        val host = hosts.firstOrNull()?.takeIf { preferSession && it in available } ?: available.maxByOrNull { host ->
                 val state = records[host to endpoint]
                 val probe = records[host to "probe"]
                 (state?.score() ?: probe?.score() ?: State().score()) + if (host == hosts.first()) .02 else 0.0

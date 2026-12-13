@@ -37,11 +37,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-
-private val selectOptionHeight = 48.dp
+import androidx.compose.ui.unit.sp
 
 internal enum class JasmineSelectSpacing(val gap: Dp) {
-    Compact(3.dp), Normal(6.dp), Relaxed(8.dp),
+    Dense(3.dp), Compact(3.dp), Normal(6.dp), Relaxed(8.dp),
 }
 
 @Composable
@@ -61,6 +60,8 @@ internal fun <T> JasmineSelect(
     val canOpen = enabled && options.isNotEmpty()
     val label = options.firstOrNull { it.first == selected }?.second ?: options.firstOrNull()?.second ?: "—"
     val colors = MaterialTheme.colorScheme
+    val dense = spacing == JasmineSelectSpacing.Dense
+    val selectOptionHeight = if (dense) 36.dp else 48.dp
     val selectMenuHeight = selectOptionHeight * 6 + spacing.gap * 5 + 16.dp
     val shape = RoundedCornerShape(14.dp)
     val fill = Brush.linearGradient(
@@ -120,11 +121,12 @@ internal fun <T> JasmineSelect(
                             setExpanded(false)
                             onSelect(value)
                         }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = if (dense) 4.dp else 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                        fontSize = if (dense) 14.sp else MaterialTheme.typography.bodyMedium.fontSize)
                     if (active) JasmineIcon(JasmineGlyph.Check, Modifier.size(18.dp), color = colors.primary)
                 }
             }

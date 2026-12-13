@@ -31,7 +31,7 @@ const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 mod routes;
 pub use routes::{DEFAULT_API, DEFAULT_IMAGES, RouteKind};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 pub(crate) mod api_timing {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
@@ -41,10 +41,16 @@ pub(crate) mod api_timing {
 
     thread_local! { static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) }; }
 
+    pub(super) fn remaining() -> Result<Option<Duration>, super::ReaderError> {
+        match DEADLINE.get() {
+            Some(end) => end.checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero()).map(Some).ok_or(super::ReaderError::ResponseTimeout),
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn limit(request: &mut reqwest::blocking::Request) -> Result<(), super::ReaderError> {
-        if let Some(end) = DEADLINE.get() {
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() { return Err(super::ReaderError::ResponseTimeout); }
+        if let Some(left) = remaining()? {
             *request.timeout_mut() = Some(left);
         }
         Ok(())
@@ -81,10 +87,10 @@ pub(crate) mod api_timing {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use api_timing::measure_http;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", test)))]
 fn measure_http<T>(action: impl FnOnce() -> T) -> T {
     action()
 }
@@ -246,7 +252,9 @@ pub struct ReaderClient {
     http: Client,
     api_origin: Url,
     image_origin: Url,
-    session_ready: Mutex<bool>,
+    // None while another request is initializing this shared client.
+    session_ready: Mutex<Option<bool>>,
+    session_changed: std::sync::Condvar,
     jar: Arc<SessionJar>,
     authenticated: bool,
     account_id: Option<u64>,
@@ -319,7 +327,8 @@ impl ReaderClient {
             } else { builder.build()? },
             api_origin,
             image_origin: origin(image_origin)?,
-            session_ready: Mutex::new(authenticated),
+            session_ready: Mutex::new(Some(authenticated)),
+            session_changed: std::sync::Condvar::new(),
             jar,
             authenticated,
             account_id: session.filter(|_| authenticated).map(|item| item.uid),
@@ -771,11 +780,11 @@ impl ReaderClient {
             title: album.name,
             chapters,
             favorite: album.is_favorite,
-            authors: album.author.unwrap_or_default(),
+            authors: album.author,
             description: album.description,
-            tags: album.tags.unwrap_or_default(),
-            works: album.works.unwrap_or_default(),
-            actors: album.actors.unwrap_or_default(),
+            tags: album.tags,
+            works: album.works,
+            actors: album.actors,
             liked: album.liked,
             total_views: album.total_views,
             likes: album.likes,
@@ -786,7 +795,7 @@ impl ReaderClient {
                 let id = v.get("id").and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok()))?;
                 let title = v.get("name")?.as_str()?.to_owned();
                 (id > 0 && id != album_id).then(|| CatalogItem { id, title,
-                    author: v.get("author").and_then(Value::as_str).unwrap_or("").into(),
+                    author: author_label(&v["author"]),
                     published: v.get("adddate").cloned(), updated: v.get("update_at").cloned() })
             }).collect(),
         })
@@ -871,12 +880,26 @@ impl ReaderClient {
             .session_ready
             .lock()
             .map_err(|_| ReaderError::Response)?;
-        if !*ready {
+        while ready.is_none() {
+            #[cfg(any(target_os = "android", test))]
+            if let Some(left) = api_timing::remaining()? {
+                ready = self.session_changed.wait_timeout(ready, left)
+                    .map_err(|_| ReaderError::Response)?.0;
+                continue;
+            }
+            ready = self.session_changed.wait(ready).map_err(|_| ReaderError::Response)?;
+        }
+        if *ready == Some(true) { return Ok(()); }
+        *ready = None;
+        drop(ready);
+        let result = (|| {
             let (response, timestamp) = self.api_get("setting", &[], false)?;
             api_data(&read_body(response, API_RESPONSE_LIMIT)?, &timestamp)?;
-            *ready = true;
-        }
-        Ok(())
+            Ok(())
+        })();
+        *self.session_ready.lock().map_err(|_| ReaderError::Response)? = Some(result.is_ok());
+        self.session_changed.notify_all();
+        result
     }
 
     pub fn page_file(&self, chapter: &Chapter, index: usize, cache: &Path) -> Result<PageFile, ReaderError> {
@@ -971,7 +994,7 @@ impl ReaderClient {
 
     fn send_bound(&self, builder: RequestBuilder) -> Result<Response, ReaderError> {
         let mut request = builder.build()?;
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", test))]
         api_timing::limit(&mut request)?;
         if !self.authenticated || request.url().origin() != self.api_origin.origin() {
             return Ok(self.http.execute(request)?);
@@ -983,7 +1006,7 @@ impl ReaderClient {
             } else {
                 request.headers_mut().remove(reqwest::header::COOKIE);
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", test))]
             api_timing::limit(&mut request)?;
             let response = self.http.execute(request.try_clone().ok_or(ReaderError::Configuration)?)?;
             self.jar.capture(&response);
@@ -1199,6 +1222,25 @@ struct ApiChapter {
     images: Vec<String>,
 }
 
+fn author_label(value: &Value) -> String {
+    match value {
+        Value::String(name) => name.clone(),
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、"),
+        _ => String::new(),
+    }
+}
+
+fn terms<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(reader)? {
+        Value::String(name) => vec![name],
+        Value::Array(values) => values.into_iter().filter_map(|v| match v {
+            Value::String(term) => Some(term),
+            _ => None,
+        }).collect(),
+        _ => Vec::new(),
+    })
+}
+
 #[derive(Deserialize)]
 struct ApiAlbum {
     id: Number,
@@ -1206,11 +1248,15 @@ struct ApiAlbum {
     #[serde(default)]
     series: Vec<ApiSeries>,
     is_favorite: Option<bool>,
-    author: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "terms")]
+    author: Vec<String>,
     description: Option<String>,
-    tags: Option<Vec<String>>,
-    works: Option<Vec<String>>,
-    actors: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "terms")]
+    tags: Vec<String>,
+    #[serde(default, deserialize_with = "terms")]
+    works: Vec<String>,
+    #[serde(default, deserialize_with = "terms")]
+    actors: Vec<String>,
     liked: Option<bool>,
     total_views: Option<Value>,
     likes: Option<Value>,
@@ -1263,7 +1309,7 @@ impl ApiCatalog {
                 Ok(CatalogItem {
                     id,
                     title: item.name,
-                    author: item.author.unwrap_or_default(),
+                    author: author_label(&item.author),
                     updated: item.update_at,
                     published: item.adddate,
                 })
@@ -1292,7 +1338,8 @@ impl ApiCatalog {
 struct ApiCatalogItem {
     id: Number,
     name: String,
-    author: Option<String>,
+    #[serde(default)]
+    author: Value,
     update_at: Option<Value>,
     adddate: Option<Value>,
 }
@@ -1322,11 +1369,7 @@ fn parse_favorites(payload: Value) -> Result<CatalogPage, ReaderError> {
     let items: Vec<_> = rows.iter().filter_map(|item| {
         let id = number(item.get("id")?).filter(|id| *id > 0)?;
         let title = item.get("name")?.as_str()?.to_owned();
-        let author = match item.get("author") {
-            Some(Value::String(name)) => name.clone(),
-            Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、"),
-            _ => String::new(),
-        };
+        let author = author_label(&item["author"]);
         Some(CatalogItem { id, title, author, published: item.get("adddate").cloned(), updated: item.get("update_at").cloned() })
     }).collect();
     if !rows.is_empty() && items.is_empty() {
@@ -1491,6 +1534,34 @@ mod tests {
 
     const CHAPTER: &str =
         r#"{"id":"438516","series_id":0,"name":"fixture","images":["00001.webp","00002.webp"]}"#;
+
+    #[test]
+    fn shared_session_initialization_respects_caller_budget() {
+        let origin = "http://127.0.0.1:12345/";
+        let client = ReaderClient::new(origin, origin, None).unwrap();
+        *client.session_ready.lock().unwrap() = None;
+        let timer = api_timing::RequestTiming::start(Some(5));
+        assert!(matches!(client.ensure_session(), Err(ReaderError::ResponseTimeout)));
+        assert!(timer.elapsed().0 >= Duration::from_millis(5));
+        drop(timer);
+        assert!(api_timing::remaining().unwrap().is_none());
+        *client.session_ready.lock().unwrap() = Some(true);
+        client.ensure_session().unwrap();
+    }
+
+    #[test]
+    fn optional_metadata_accepts_single_and_multiple_authors() {
+        let page: ApiCatalog = serde_json::from_value(serde_json::json!({
+            "content": [{"id": 7, "name": "test", "author": ["A", null, "B"]}]
+        })).unwrap();
+        assert_eq!(page.into_page().unwrap().items[0].author, "A、B");
+        let album: ApiAlbum = serde_json::from_value(serde_json::json!({
+            "id": 7, "name": "test", "author": "A", "tags": [null, "B"], "works": null
+        })).unwrap();
+        assert_eq!(album.author, ["A"]);
+        assert_eq!(album.tags, ["B"]);
+        assert!(album.works.is_empty() && album.actors.is_empty());
+    }
 
     #[test]
     fn catalog_handles_both_identifier_formats_and_nullable_totals() {

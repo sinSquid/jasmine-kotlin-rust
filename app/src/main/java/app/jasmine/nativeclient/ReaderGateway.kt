@@ -252,6 +252,9 @@ internal class ReaderGateway(
         readRequest(commentKey(album, page))
     }
 
+    suspend fun refreshedComments(album: Long, page: Int): JSONObject? =
+        refreshed[commentKey(album, page).toString()]?.await()
+
     suspend fun discussionLogin(website: String, username: String, password: String): JSONObject = withContext(background) {
         invoke(JSONObject().put("method", "discussion_login").put("website", website)
             .put("username", username).put("password", password), includeAccount = false)
@@ -607,13 +610,15 @@ internal class ReaderGateway(
             val stale = age !in 0 until ttl * 60000 || (endpoint == "album" && age >= 7_200_000L)
             if (stale || (endpoint == "album" && session != null)) {
                 if (refreshed.size > 32) refreshed.entries.removeIf { it.value.isCompleted }
-                refreshed.computeIfAbsent(key) {
-                    refreshScope.async {
+                refreshed.compute(key) { _, previous ->
+                    previous?.takeUnless { it.isCompleted } ?: refreshScope.async {
                         try { fetch(3) }
                         catch (e: CancellationException) { throw e }
                         catch (_: Exception) { Log.w("JasmineApi", "Refresh failed endpoint=$endpoint"); null }
                     }
                 }
+            } else {
+                refreshed[key]?.takeIf { it.isCompleted }?.let { refreshed.remove(key, it) }
             }
             if (BuildConfig.DEBUG) Log.d("JasmineApi", "cache=$endpoint stale=$stale")
             return cached
@@ -644,16 +649,20 @@ internal class ReaderGateway(
         var failure: ApiFailure? = null
         repeat(2) {
             currentCoroutineContext().ensureActive()
-            val host = ApiRoutes.choose(candidates, endpoint) ?: throw failure ?: ApiFailure("connection", null)
+            val preferSession = endpoint == "album" && session != null && candidates.firstOrNull() == apiOrigin
+            val host = ApiRoutes.choose(candidates, endpoint, preferSession)
+                ?: throw failure ?: ApiFailure("connection", null)
             candidates.remove(host)
             val started = SystemClock.elapsedRealtime()
             if (started >= deadline) throw ApiFailure("timeout", null)
             val call = JSONObject(request.toString()).put("api", host).put("budget_ms", minOf(6000L, deadline - started))
             images?.let { call.put("images", it) }
             proxy?.let { call.put("proxy", it) }
-            val personal = host == apiOrigin && endpoint == "album" && session != null
+            val personal = host == apiOrigin && preferSession
             try {
-                val result = perform(call, if (personal) session?.let { SessionVault.begin(it) } else null, timing)
+                val snapshot = if (personal) session?.let { SessionVault.begin(it) } else null
+                val result = perform(call, snapshot, timing)
+                if (snapshot != null && !SessionVault.isCurrentOwner(snapshot.owner)) throw ApiFailure("superseded", null)
                 if (!personal && endpoint == "album") {
                     result.remove("favorite")
                     result.remove("liked")

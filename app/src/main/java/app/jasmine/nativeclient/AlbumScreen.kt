@@ -118,7 +118,8 @@ internal fun AlbumScreen(
     val colors = MaterialTheme.colorScheme
     var expanded by remember(album.id) { mutableStateOf(false) }
     var canExpand by remember(album.id) { mutableStateOf(false) }
-    var detailTab by rememberSaveable(album.id) { mutableStateOf(0) }
+    var selectedTab by rememberSaveable(album.id) { mutableStateOf(0) }
+    val detailTab = if (selectedTab == 2 && album.authors.isEmpty()) 3 else selectedTab
     val comments = detailTab == 1
     val commentScroll = rememberLazyListState()
     val relatedScroll = rememberLazyListState()
@@ -223,7 +224,7 @@ internal fun AlbumScreen(
 
     val overview: LazyListScope.() -> Unit = {
         item {
-            Column(Modifier.fillMaxWidth().padding(bottom = if (comments) 0.dp else 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Box(Modifier.fillMaxWidth()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                         BookCover(album.id, gateway, format = CoverFormat.Detail)
@@ -288,7 +289,7 @@ internal fun AlbumScreen(
             }
         }
         if (album.description.isNotBlank()) item {
-            Column(Modifier.padding(bottom = if (comments) 0.dp else 6.dp).padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.padding(top = 4.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("简介", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Row {
                     Text(album.description, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
@@ -305,12 +306,13 @@ internal fun AlbumScreen(
                     val labels = listOfNotNull("章节" to album.chapters.size.toLong(), "评论" to album.commentCount,
                         if (album.authors.isEmpty()) null else "同作者" to null, "推荐" to null)
                     labels.forEachIndexed { index, (label, count) ->
-                        val selected = index == detailTab
+                        val tab = if (index == 2 && album.authors.isEmpty()) 3 else index
+                        val selected = tab == detailTab
                         Box(Modifier.weight(1f).height(40.dp).selectable(selected, enabled = !posting, role = Role.Tab) {
                             if (!selected) {
                                 chapterJob?.cancel()
                                 pendingChapter = null
-                                detailTab = index
+                                selectedTab = tab
                             }
                         }, contentAlignment = Alignment.Center) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -328,9 +330,11 @@ internal fun AlbumScreen(
         }
     }
     val authorLists = remember(gateway, album.id) { mutableMapOf<String, Pair<CatalogState, LazyListState>>() }
-    var authorIndex by rememberSaveable(album.id) { mutableStateOf(0) }
+    var selectedAuthor by rememberSaveable(album.id) { mutableStateOf<String?>(null) }
     if (detailTab >= 2) {
-        val author = album.authors.getOrNull(authorIndex).takeIf { detailTab == 2 }
+        val author = if (detailTab == 2) {
+            selectedAuthor?.takeIf { it in album.authors } ?: album.authors.firstOrNull()
+        } else null
         val entry = author?.let { name ->
             authorLists.getOrPut(name) {
                 CatalogState(gateway, scope, CatalogQuery.Search(name, 2, "mr"),
@@ -347,7 +351,8 @@ internal fun AlbumScreen(
             snapshotFlow {
                 val info = scroll.layoutInfo
                 val nearEnd = (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 3
-                Triple(nearEnd && !state.loading && state.hasMore, scroll.isScrollInProgress, state.items.size)
+                Triple(nearEnd && !state.loading && state.hasMore && (!state.failed || scroll.lastScrolledForward),
+                    scroll.isScrollInProgress, state.items.size)
             }.collect { (ready, scrolling, size) ->
                 if (!scrolling) retryArmed = true
                 if (ready && (!state.failed || (size > 0 && scrolling && retryArmed))) {
@@ -357,26 +362,32 @@ internal fun AlbumScreen(
             }
         }
         LazyColumn(state = scroll, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        ) {
             overview()
             if (author != null && album.authors.size > 1) item {
+                Spacer(Modifier.height(14.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(album.authors.size) { i ->
-                        Text(album.authors[i], Modifier.clickable { authorIndex = i }.padding(vertical = 10.dp),
-                            color = if (authorIndex == i) colors.primary else colors.onSurfaceVariant)
+                        val name = album.authors[i]
+                        val selected = author == name
+                        Text(name, Modifier.selectable(selected, role = Role.Tab) { selectedAuthor = name }.padding(vertical = 10.dp),
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                            color = if (selected) colors.primary else colors.onSurfaceVariant)
                     }
                 }
             }
             if (state != null && results.isEmpty() && (state.loading || state.hasMore)) item {
+                Spacer(Modifier.height(14.dp))
                 Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
                     if (state.failed) JasmineRetryIcon("重新加载同作者作品") { state.fetch() }
                     else JasmineLoadingDots("加载同作者作品")
                 }
             } else if (results.isEmpty()) item {
+                Spacer(Modifier.height(14.dp))
                 Box(Modifier.fillMaxWidth().heightIn(min = 120.dp), contentAlignment = Alignment.Center) { Text(if (state == null) "暂无推荐" else "暂无其他作品") }
             }
             items(results.chunked(4), key = { row -> row.first().id }) { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     row.forEach { related ->
                         Column(Modifier.weight(1f).clickable(enabled = enabled && !posting,
                             interactionSource = null, indication = null) { onRelated(related) }) {
@@ -394,6 +405,7 @@ internal fun AlbumScreen(
                 }
             }
             if (results.isNotEmpty() && state?.loading == true) item {
+                Spacer(Modifier.height(14.dp))
                 Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
                     JasmineLoadingDots("加载下一页")
                 }

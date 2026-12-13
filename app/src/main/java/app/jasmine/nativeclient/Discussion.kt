@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
@@ -130,18 +131,22 @@ internal fun Discussion(
         loading = true
         failed = false
         try {
-            val data = gateway.comments(album, page)
-            val list = data.optJSONArray("list")
-            val number = list?.length() ?: 0
-            rows = buildList {
-                for (index in 0 until number) list?.optJSONObject(index)?.let { addComments(it, this, 0) }
+            fun display(data: JSONObject) {
+                val list = data.optJSONArray("list")
+                val number = list?.length() ?: 0
+                rows = buildList {
+                    for (index in 0 until number) list?.optJSONObject(index)?.let { addComments(it, this, 0) }
+                }
+                val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
+                val observedPageSize = if (page == 1 && number > 0) number else pageSize
+                val lastPage = total?.let { pageCountFor(it, observedPageSize) }
+                    ?: (page + if (number == observedPageSize) 1 else 0)
+                onPageInfo(observedPageSize, lastPage)
+                if (page > lastPage) onPage(lastPage)
             }
-            val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
-            val observedPageSize = if (page == 1 && number > 0) number else pageSize
-            val lastPage = total?.let { pageCountFor(it, observedPageSize) }
-                ?: (page + if (number == observedPageSize) 1 else 0)
-            onPageInfo(observedPageSize, lastPage)
-            if (page > lastPage) onPage(lastPage)
+            display(gateway.comments(album, page))
+            loading = false
+            gateway.refreshedComments(album, page)?.let(::display)
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
@@ -175,11 +180,11 @@ internal fun Discussion(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.ime.exclude(
                 WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout))),
             contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, bottom = footerHeight + 14.dp, top = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             overview()
             item(key = "comment-input") {
                 if (account != null) {
+                    Spacer(Modifier.height(5.dp))
                     val editorRegion = remember { BringIntoViewRequester() }
                     val imeHeight = WindowInsets.ime.getBottom(LocalDensity.current)
                     LaunchedEffect(focused, imeHeight) {
@@ -220,8 +225,12 @@ internal fun Discussion(
                 }
             }
             when {
-                loading -> item { DiscussionSkeleton() }
+                loading -> item {
+                    Spacer(Modifier.height(5.dp))
+                    DiscussionSkeleton()
+                }
                 failed -> item {
+                    Spacer(Modifier.height(5.dp))
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
                         contentAlignment = Alignment.Center,
@@ -229,11 +238,12 @@ internal fun Discussion(
                         JasmineRetryIcon("评论列表加载失败，点击重试") { attempt++ }
                     }
                 }
-                threads.isEmpty() -> item { Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
+                threads.isEmpty() -> item { Box(Modifier.fillMaxWidth().padding(top = 29.dp, bottom = 24.dp), contentAlignment = Alignment.Center) {
                     Text("暂无评论", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } }
                 else -> {
                     items(threads) { thread ->
+                        Spacer(Modifier.height(5.dp))
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         var expanded by remember(thread) { mutableStateOf(false) }
                         for (comment in if (expanded) thread else thread.take(1)) {
@@ -284,6 +294,7 @@ internal fun Discussion(
             actions = { dismiss ->
                 TextButton(enabled = !sending, onClick = dismiss) { Text("取消") }
                 Button(enabled = !sending && username.isNotBlank() && password.isNotEmpty(), onClick = {
+                    if (sending) return@Button
                     val valid = runCatching {
                         URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null }
                     }.getOrDefault(false)
@@ -302,11 +313,11 @@ internal fun Discussion(
                 }) { JasmineActionLabel("登录网页端", sending, "正在登录网页端") }
             },
         ) {
-            OutlinedTextField(website, { website = it }, label = { Text("网页线路 HTTPS 地址") },
+            OutlinedTextField(website, { website = it }, enabled = !sending, label = { Text("网页线路 HTTPS 地址") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(username, { username = it }, label = { Text("用户名") },
+            OutlinedTextField(username, { username = it }, enabled = !sending, label = { Text("用户名") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(password, { password = it }, label = { Text("密码") }, singleLine = true,
+            OutlinedTextField(password, { password = it }, enabled = !sending, label = { Text("密码") }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
         }
     }
