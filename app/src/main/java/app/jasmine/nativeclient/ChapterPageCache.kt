@@ -160,6 +160,13 @@ internal class ChapterPageCache(
         android.graphics.BitmapFactory.decodeFile(file.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
+    fun clearPreferred() = synchronized(keys) {
+        if (preferred.isNotEmpty()) {
+            preferred = emptySet()
+            cache.keepPages(chapterKey, emptySet())
+        }
+    }
+
     fun release() = synchronized(keys) {
         released = true
         keys.evictAll()
