@@ -243,6 +243,7 @@ impl Chapter {
 
 #[derive(Debug, Serialize)]
 pub struct PageFile {
+    pub cached: bool,
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
@@ -932,11 +933,11 @@ impl ReaderClient {
             &PageTarget {
                 album_id: chapter.album_id, chapter_id: chapter.chapter_id,
                 scramble_id: chapter.scramble_id, name: name.clone(),
-            }, cache, None, false,
+            }, cache, None, false, &mut |_, _| {},
         )
     }
 
-    pub fn page_target_file(&self, page: &PageTarget, cache: &Path, retry_after: Option<&str>, transient: bool) -> Result<PageFile, ReaderError> {
+    pub fn page_target_file(&self, page: &PageTarget, cache: &Path, retry_after: Option<&str>, transient: bool, on_size: &mut dyn FnMut(u32, u32)) -> Result<PageFile, ReaderError> {
         let name = &page.name;
         if page.album_id == 0 || page.chapter_id == 0 || !valid_image_name(name) {
             return Err(ReaderError::Chapter);
@@ -953,6 +954,7 @@ impl ReaderClient {
             ))
         {
             return Ok(PageFile {
+                cached: true,
                 path,
                 width,
                 height,
@@ -970,7 +972,12 @@ impl ReaderClient {
             .header("X-Requested-With", "com.JMComic3.app"))?;
         fs::create_dir_all(cache)?;
         let mut body = tempfile::tempfile_in(cache)?;
-        copy_image_body(response, IMAGE_RESPONSE_LIMIT, &mut body)?;
+        if transient {
+            let mut stream = PageStream { output: &mut body, header: Vec::new(), next: 32, on_size };
+            copy_image_body(response, IMAGE_RESPONSE_LIMIT, &mut stream)?;
+        } else {
+            copy_image_body(response, IMAGE_RESPONSE_LIMIT, &mut body)?;
+        }
         body.rewind()?;
         let stem = name.rsplit_once('.').ok_or(ReaderError::Chapter)?.0;
         let strips = strip_count(page.scramble_id, page.chapter_id, stem);
@@ -994,6 +1001,7 @@ impl ReaderClient {
         if !transient { temporary.as_file().sync_all()?; }
         temporary.persist(&path).map_err(|error| error.error)?;
         Ok(PageFile {
+            cached: false,
             path,
             width: image.width(),
             height: image.height(),
@@ -1147,6 +1155,37 @@ fn read_body(response: Response, limit: u64) -> Result<Vec<u8>, ReaderError> {
     let mut bytes = Vec::new();
     copy_body(response, limit, &mut bytes)?;
     Ok(bytes)
+}
+
+// Probe only a bounded prefix of the same response. A partial header is not a decode error.
+struct PageStream<'a> {
+    output: &'a mut dyn io::Write,
+    header: Vec<u8>,
+    next: usize,
+    on_size: &'a mut dyn FnMut(u32, u32),
+}
+
+impl io::Write for PageStream<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        const LIMIT: usize = 64 * 1024;
+        let n = self.output.write(bytes)?;
+        if self.next <= LIMIT {
+            self.header.extend_from_slice(&bytes[..n.min(LIMIT - self.header.len())]);
+            if self.header.len() >= self.next {
+                let dimensions = ImageReader::new(io::Cursor::new(&self.header))
+                    .with_guessed_format().ok().and_then(|reader| checked_dimensions(reader).ok());
+                if let Some((w, h)) = dimensions {
+                    (self.on_size)(w, h);
+                    self.next = usize::MAX;
+                } else {
+                    self.next = if self.header.len() == LIMIT { usize::MAX } else { (self.header.len() * 2).min(LIMIT) };
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.output.flush() }
 }
 
 fn copy_image_body(response: Response, limit: u64, output: &mut impl io::Write) -> Result<(), ReaderError> {
@@ -2060,6 +2099,25 @@ mod tests {
     }
 
     #[test]
+    fn page_stream_reports_dimensions_once_before_download_finishes() {
+        let bytes = stripe_fixture();
+        let mut output = Vec::new();
+        let mut events = Vec::new();
+        {
+            let mut record = |w, h| events.push((w, h));
+            let mut stream = PageStream {
+                output: &mut output, header: Vec::new(), next: 32, on_size: &mut record,
+            };
+            stream.write_all(&bytes[..8]).unwrap();
+            stream.write_all(&bytes[8..bytes.len() - 1]).unwrap();
+            assert_eq!(stream.next, usize::MAX);
+            stream.write_all(&bytes[bytes.len() - 1..]).unwrap();
+        }
+        assert_eq!(events, vec![(2, 13)]);
+        assert_eq!(output, bytes);
+    }
+
+    #[test]
     fn restores_odd_image_height_like_python_reference() {
         let ids = [220979, 220980, 268850, 421925, 421926, 438516];
         assert_eq!(
@@ -2197,10 +2255,10 @@ mod tests {
         let page = client.page_file(&chapter, 0, cache.path()).unwrap();
         server.join().unwrap();
         assert_eq!((page.width, page.height), (2, 13));
-        assert_eq!(
-            client.page_file(&chapter, 0, cache.path()).unwrap().path,
-            page.path
-        );
+        assert!(!page.cached);
+        let hit = client.page_file(&chapter, 0, cache.path()).unwrap();
+        assert!(hit.cached);
+        assert_eq!(hit.path, page.path);
     }
 
     #[test]

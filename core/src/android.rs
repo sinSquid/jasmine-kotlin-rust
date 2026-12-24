@@ -144,7 +144,7 @@ enum Operation {
     },
 }
 
-fn dispatch(request: Request) -> Result<Value, DispatchError> {
+fn dispatch(request: Request, on_size: &mut dyn FnMut(u32, u32)) -> Result<Value, DispatchError> {
     let api = request.api.as_deref().unwrap_or(DEFAULT_API);
     let images = request.images.as_deref().unwrap_or(DEFAULT_IMAGES);
     // Route checks can target a different origin and must never use the account cookie jar.
@@ -279,14 +279,14 @@ fn dispatch(request: Request) -> Result<Value, DispatchError> {
             cache,
         } => serde_json::to_value(
             client
-                .page_target_file(&target, Path::new(&cache), request.cache_only_retry_after.as_deref(), transient)
+                .page_target_file(&target, Path::new(&cache), request.cache_only_retry_after.as_deref(), transient, on_size)
                 .map_err(DispatchError::Api)?,
         ),
     };
     response.map_err(|_| "invalid reader response".into())
 }
 
-fn response_for(input: &str) -> Value {
+fn response_for(input: &str, on_size: &mut dyn FnMut(u32, u32)) -> Value {
     if input.len() > 1024 * 1024 {
         return json!({"error": "request too large"});
     }
@@ -300,7 +300,7 @@ fn response_for(input: &str) -> Value {
     )).then(|| RequestTiming::start(request.budget_ms));
     crate::reader::session_jar::take_changes();
     crate::reader::session_jar::take_base();
-    let result = dispatch(request);
+    let result = dispatch(request, on_size);
     // A rejected request can set an anonymous cookie, including during redirects.
     let changes = crate::reader::session_jar::take_changes();
     let base = crate::reader::session_jar::take_base();
@@ -323,6 +323,7 @@ pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_request(
     mut env: JNIEnv,
     _receiver: JObject,
     request: JString,
+    listener: JObject,
 ) -> jstring {
     let Ok(input) = env
         .get_string(&request)
@@ -330,7 +331,13 @@ pub extern "system" fn Java_app_jasmine_nativeclient_NativeCore_request(
     else {
         return std::ptr::null_mut();
     };
-    let response = std::panic::catch_unwind(|| response_for(&input))
+    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        response_for(&input, &mut |w, h| {
+            if !listener.is_null() {
+                let _ = env.call_method(&listener, "onSize", "(II)V", &[(w as i32).into(), (h as i32).into()]);
+            }
+        })
+    }))
         .unwrap_or_else(|_| json!({"error": "reader unavailable"}));
     env.new_string(response.to_string())
         .map(JString::into_raw)

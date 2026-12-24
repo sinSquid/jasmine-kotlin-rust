@@ -106,6 +106,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -140,7 +141,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
@@ -497,10 +497,12 @@ private class ReaderPart(val data: ReadingSource, val cache: ChapterPageCache) {
         is ReadingSource.Online -> data.chapter.title
         is ReadingSource.Offline -> data.chapter.title
     }
-    val sizes = mutableStateMapOf<Int, IntSize>()
+    val sizes = cache.sizes
     var lastDrawn by mutableStateOf(false)
     fun size(i: Int) = sizes[i] ?: (data as? ReadingSource.Offline)?.chapter?.files?.getOrNull(i)?.let { IntSize(it.width, it.height) }
 }
+
+private enum class PreloadStep { File, Spare, Near, Next }
 
 private data class StripPage(val part: ReaderPart, val index: Int) {
     val key get() = "${part.id}:$index"
@@ -827,7 +829,10 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                     is ReadingSource.Offline -> gateway.offlinePages(source.chapter)
                 }.also { openedPages = it }
             }
-            val image = try { pages.page(index, width) }
+            val warmNext = !refresh && source is ReadingSource.Online && display.preloadCount > 0 &&
+                index + 1 < source.pageCount && display.direction == ReaderDirection.Vertical &&
+                display.layout != ReaderLayout.Gallery
+            val image = try { pages.entryPage(index, width, if (warmNext) scope else null) }
             catch (canceled: CancellationException) { throw canceled }
             catch (error: Exception) { throw EntryImageFailure(error) }
             coroutineContext.ensureActive()
@@ -1609,12 +1614,17 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         LaunchedEffect(source, preloadCount, sampleWidth, showChapters, preloadActive, display.layout, display.direction) {
             fastScroll = false
             if (!preloadActive || showChapters) return@LaunchedEffect
-            val running = mutableMapOf<StripPage, kotlinx.coroutines.Job>()
-            val permits = kotlinx.coroutines.sync.Semaphore(2)
+            val running = mutableMapOf<StripPage, Job>()
+            // Remember how far each page was prepared until it leaves the window.
+            val attempted = mutableMapOf<StripPage, PreloadStep>()
+            var revision by mutableIntStateOf(0)
             var previous: StripPage? = null
             var lastChange = 0L
-            var settle: kotlinx.coroutines.Job? = null
-            snapshotFlow { if (hasDrawnPage) latestSequence to Triple(latestRange, forward, fastScroll) else null }.collect { update ->
+            var rapid by mutableStateOf(false)
+            var settle: Job? = null
+            snapshotFlow {
+                if (hasDrawnPage) Triple(latestSequence, latestRange to forward, revision to fastScroll) else null
+            }.collect { update ->
                 if (update == null) return@collect
                 val (sequence, edge) = update
                 if (edge.first.isEmpty()) return@collect
@@ -1622,49 +1632,60 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                 if (previous != first) {
                     val now = SystemClock.elapsedRealtime()
                     val old = previous
-                    fastScroll = old != null && (now - lastChange < 135 ||
-                        (old.part === first.part && kotlin.math.abs(old.index - first.index) > 1))
+                    val elapsed = now - lastChange
+                    val skipped = old != null && old.part === first.part && kotlin.math.abs(old.index - first.index) > 1
+                    rapid = old != null && (elapsed < 75 || skipped)
+                    fastScroll = old != null && (elapsed < 135 || skipped)
                     previous = first
                     lastChange = now
                     settle?.cancel()
-                    if (fastScroll) settle = launch { delay(160); fastScroll = false }
+                    if (fastScroll) settle = launch { delay(160); rapid = false; fastScroll = false }
                 }
-                val targets = linkedSetOf<StripPage>()
-                for (ahead in listOf(edge.second, !edge.second)) {
-                    val count = when {
-                        ahead != edge.second -> if (fastScroll) 0 else reverseCount
-                        fastScroll -> minOf(2, preloadCount)
-                        else -> preloadCount
-                    }
-                    val pages = (1..count).mapNotNull { distance ->
-                        val index = if (ahead) edge.first.last + distance else edge.first.first - distance
-                        if (index in 0 until sequence.count) sequence.page(index) else null
-                    }
-                    val boundary = pages.firstOrNull { it.part !== window.current }
-                    if (boundary != null && pages.indexOf(boundary) == 1) targets.add(boundary)
-                    targets.addAll(pages)
+                // Rebuild only the waiting list. Keep in-flight work shared with visible cells.
+                val targets = linkedMapOf<StripPage, PreloadStep>()
+                fun add(ahead: Boolean, distance: Int, step: PreloadStep) {
+                    val index = if (ahead) edge.first.last + distance else edge.first.first - distance
+                    if (index in 0 until sequence.count) targets[sequence.page(index)] = step
                 }
+                val main = if (rapid) minOf(2, preloadCount) else preloadCount
+                val reverse = when {
+                    rapid -> 0
+                    fastScroll -> minOf(1, reverseCount)
+                    else -> reverseCount
+                }
+                if (main >= 1) add(edge.second, 1, PreloadStep.Next)
+                if (main >= 2) add(edge.second, 2, PreloadStep.Near)
+                val nearest = targets.keys.toList()
+                for (distance in 3..main) add(edge.second, distance, if (fastScroll && distance > 3) PreloadStep.File else PreloadStep.Spare)
+                for (distance in 1..reverse) add(!edge.second, distance, PreloadStep.Spare)
+
                 val visible = edge.first.map(sequence::page)
                 for (owner in sequence.parts) {
                     if (visible.none { it.part === owner }) owner.cache.clearPreferred()
+                    owner.cache.keepNear(nearest.filter { it.part === owner }.map { it.index }, sampleWidth)
                 }
-                running.entries.removeAll { (page, task) ->
+                attempted.keys.retainAll(targets.keys)
+                running.values.removeAll { it.isCompleted }
+                for ((page, task) in running.toMap()) {
                     if (page !in targets && page !in visible) task.cancel()
-                    !task.isActive
                 }
-                for (page in targets) {
+                for ((page, step) in targets) {
+                    if (running.size >= 3) break
                     val (owner, local) = page
-                    if (running.containsKey(page) || owner.cache.peek(local, sampleWidth) != null) continue
-                    running[page] = launch {
-                        permits.withPermit {
-                            try {
-                                val loc = owner.cache.warmFile(local)
-                                owner.sizes[local] = IntSize(loc.width, loc.height)
-                                owner.cache.warmImage(local, sampleWidth)
-                            } catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { /* Visible pages retain their own retry action. */ }
-                        }
+                    if (page in running || attempted[page]?.let { it >= step } == true) continue
+                    if (owner.cache.peek(local, sampleWidth) != null) continue
+                    val job = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                        try {
+                            val loc = owner.cache.warmFile(local)
+                            owner.sizes[local] = IntSize(loc.width, loc.height)
+                            if (step != PreloadStep.File) owner.cache.warmImage(local, sampleWidth)
+                            attempted[page] = step
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { attempted[page] = step }
                     }
+                    running[page] = job
+                    job.invokeOnCompletion { running.remove(page); revision++ }
+                    job.start()
                 }
             }
         }
@@ -1728,11 +1749,20 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                 }
             }
             PageCell(owner, index, sampleWidth, cache::page, modifier.then(inset),
-                fitWindow, stripZoom, panX, wasDisplayed = cache.wasDisplayed(index), allowPinch = !zoomable, doubleTap = display.doubleTap, primaryFeedback = primary && !fastScroll,
+                fitWindow, stripZoom, panX, wasDisplayed = cache.wasDisplayed(index),
+                // The entry transition already fades the entire canvas over its source.
+                entryTransition = !interactive && owner === window.origin && index == initialPage && firstImage != null,
+                allowPinch = !zoomable, doubleTap = display.doubleTap, primaryFeedback = primary,
+                fast = fastScroll, visible = visible, backdrop = display.backdrop.color,
                 preparedPage = firstImage.takeIf { owner === window.origin && index == initialPage } ?: cache.peek(index, sampleWidth),
                 knownSize = owner.size(index) ?: remember(owner, index) {
-                    (1..3).firstNotNullOfOrNull { owner.size(index - it) ?: owner.size(index + it) }
-                        ?.takeIf { it.height.toLong() <= it.width * 4L }
+                    fun estimate(size: IntSize?) = size?.takeIf { it.width > 0 && it.height in 1..it.width * 4 }
+                    (1..3).firstNotNullOfOrNull { estimate(owner.size(index - it)) ?: estimate(owner.size(index + it)) }
+                        ?: (1..3).firstNotNullOfOrNull { distance ->
+                            listOf(position - distance, position + distance).firstNotNullOfOrNull { i ->
+                                if (i !in 0 until sequence.count) null else sequence.page(i).let { estimate(it.part.size(it.index)) }
+                            }
+                        }
                 },
                 onSizeKnown = { owner.sizes[index] = it },
                 onTap = { toggleControls(it - imageOrigin, viewport) },
@@ -1795,7 +1825,11 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                         snapshotFlow { !pages.isScrollInProgress && visiblePage == pageCount - 1 }.collectLatest { readEnd(it) }
                     }
                     val item: @Composable (Int) -> Unit = { index ->
-                        cell(index, Modifier.fillMaxSize(), true, pages.currentPage == index, pages.currentPage == index)
+                        val pageKey = sequence.page(index).key
+                        val exposed by remember(pages, pageKey) {
+                            derivedStateOf { pages.layoutInfo.visiblePagesInfo.any { it.key == pageKey } }
+                        }
+                        cell(index, Modifier.fillMaxSize(), true, exposed, pages.currentPage == index)
                     }
                     val pageKey: (Int) -> Any = { sequence.page(it).key }
                     if (vertical) VerticalPager(pages, Modifier.fillMaxSize(), key = pageKey, userScrollEnabled = zoom == null) { item(it) }
@@ -1814,8 +1848,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     }
                     val visiblePages by remember(position) {
                         derivedStateOf {
-                            val items = position.layoutInfo.visibleItemsInfo
-                            (items.firstOrNull()?.index ?: pageAtEntry)..(items.lastOrNull()?.index ?: pageAtEntry)
+                            position.layoutInfo.visibleItemsInfo.map { it.key }
                         }
                     }
                     LaunchedEffect(position, sequence, sampleWidth, extent, interactive) {
@@ -1878,7 +1911,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                             items(sequence.count, key = itemKey) { index ->
                                 val page = sequence.page(index)
                                 val sizeModifier = if (index == sequence.count - 1) Modifier.onSizeChanged { lastPageHeight = it.height } else Modifier
-                                cell(index, sizeModifier, false, index in visiblePages, index == visiblePages.first)
+                                cell(index, sizeModifier, false, page.key in visiblePages, page.key == visiblePages.firstOrNull())
                                 if (page.index == page.part.data.pageCount - 1 && index + 1 < sequence.count) {
                                     Box(Modifier.fillMaxWidth().height(28.dp), contentAlignment = Alignment.Center) {
                                         val ink = if (display.backdrop.color.luminance() > .4f) Color.Black else Color.White
@@ -1897,8 +1930,9 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                         val pageWidth = this@BoxWithConstraints.maxWidth
                         LazyRow(state = position, reverseLayout = reverse, modifier = strip.fillMaxSize(), userScrollEnabled = zoom == null) {
                             items(sequence.count, key = itemKey) { index ->
+                                val page = sequence.page(index)
                                 cell(index, Modifier.width(pageWidth).fillMaxHeight(), true,
-                                    index in visiblePages, index == visiblePages.first)
+                                    page.key in visiblePages, page.key == visiblePages.firstOrNull())
                             }
                         }
                     }
@@ -2278,7 +2312,7 @@ private const val readerLoadingDelayMillis = 300L
 private sealed interface PageDisplay {
     data object Loading : PageDisplay
     data object Failed : PageDisplay
-    data class Ready(val page: ReaderPage, val animateIn: Boolean) : PageDisplay
+    data class Ready(val page: ReaderPage, val fadeMillis: Int) : PageDisplay
 }
 
 @Composable
@@ -2292,8 +2326,8 @@ private fun PageCell(
     zoom: Float,
     panX: Float,
     allowPinch: Boolean, doubleTap: Boolean,
-    primaryFeedback: Boolean,
-    wasDisplayed: Boolean,
+    primaryFeedback: Boolean, fast: Boolean, visible: Boolean, backdrop: Color,
+    wasDisplayed: Boolean, entryTransition: Boolean,
     preparedPage: ReaderPage?,
     knownSize: IntSize?,
     onSizeKnown: (IntSize) -> Unit,
@@ -2303,21 +2337,27 @@ private fun PageCell(
     onDraw: () -> Unit,
 ) {
     var attempt by remember(source, index) { mutableIntStateOf(0) }
-    val latestPrimaryFeedback by rememberUpdatedState(primaryFeedback)
+    val latestVisible by rememberUpdatedState(visible)
+    val latestFast by rememberUpdatedState(fast)
     val latestSizeKnown by rememberUpdatedState(onSizeKnown)
     val prepared = preparedPage.takeIf { attempt == 0 }
-    val state by key(source, index, attempt) {
-        produceState<PageDisplay>(prepared?.let { PageDisplay.Ready(it, false) } ?: PageDisplay.Loading, widthPx) {
+    val state by key(source, index, attempt, widthPx) {
+        produceState<PageDisplay>(prepared?.let { PageDisplay.Ready(it, if (wasDisplayed || entryTransition) 0 else 120) } ?: PageDisplay.Loading, widthPx) {
             if (prepared != null) {
-                value = PageDisplay.Ready(prepared, false)
                 latestSizeKnown(IntSize(prepared.width, prepared.height))
                 return@produceState
             }
             value = try {
-                val started = SystemClock.elapsedRealtime()
+                if (!latestVisible) snapshotFlow { latestVisible }.first { it }
                 val page = loadPage(index, widthPx)
                 latestSizeKnown(IntSize(page.width, page.height))
-                PageDisplay.Ready(page, !wasDisplayed && latestPrimaryFeedback && SystemClock.elapsedRealtime() - started >= readerLoadingDelayMillis)
+                PageDisplay.Ready(page, when {
+                    attempt > 0 -> 200
+                    wasDisplayed -> 0
+                    latestFast -> 80
+                    page.fromDisk -> 150
+                    else -> 200
+                })
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
@@ -2327,13 +2367,17 @@ private fun PageCell(
     }
     val aspectPlaceholder = knownSize?.takeIf { it.width > 0 && it.height > 0 }
     val slot = if (fitWindow) Modifier.fillMaxSize() else Modifier.fillMaxWidth().then(
-        if (aspectPlaceholder == null) Modifier.height(260.dp)
+        if (aspectPlaceholder == null) Modifier.aspectRatio(2f / 3f / zoom)
         else Modifier.aspectRatio(aspectPlaceholder.width.toFloat() / aspectPlaceholder.height / zoom),
     )
+    val placeholder = remember(backdrop) {
+        val ink = if (backdrop.luminance() < .5f) FixedColors.white else FixedColors.black
+        Brush.verticalGradient(listOf(ink.copy(alpha = .03f), ink.copy(alpha = .05f), ink.copy(alpha = .03f)))
+    }
     val showLoading = if (primaryFeedback && state == PageDisplay.Loading) loadingHasWaited(readerLoadingDelayMillis) else false
     Box(modifier) {
         when (val item = state) {
-            PageDisplay.Loading -> Box(slot)
+            PageDisplay.Loading -> Box(slot.background(placeholder))
             PageDisplay.Failed -> Box(slot, contentAlignment = Alignment.Center) {
                 JasmineRetryIcon("重试第 ${index + 1} 页") { attempt++ }
             }
@@ -2341,10 +2385,17 @@ private fun PageCell(
                 val page = item.page
                 val aspect = page.width.toFloat() / page.height
                 val base = if (fitWindow) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(aspect / zoom)
-                val opacity = remember(page, item.animateIn) { Animatable(if (item.animateIn) 0f else 1f) }
-                LaunchedEffect(opacity) {
-                    if (item.animateIn) opacity.animateTo(1f, tween(150))
+                val opacity = remember(page) { Animatable(if (item.fadeMillis == 0) 1f else 0f) }
+                LaunchedEffect(opacity, visible) {
+                    if (visible && opacity.value < 1f) {
+                        val duration = if (fast && attempt == 0) 80 else item.fadeMillis
+                        opacity.animateTo(1f, tween(duration, easing = androidx.compose.animation.core.LinearOutSlowInEasing))
+                    }
                 }
+                if (item.fadeMillis > 0) Box(Modifier.matchParentSize().graphicsLayer {
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                    alpha = 1f - opacity.value
+                }.background(placeholder))
                 var coordinates by remember(page) { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
                 val latestTap by rememberUpdatedState(onTap)
                 val latestZoom by rememberUpdatedState(onZoom)
@@ -2382,6 +2433,7 @@ private fun PageCell(
                         contentDescription = "第 ${index + 1} 页，漫画图片",
                         contentScale = if (fitWindow) ContentScale.Fit else ContentScale.FillBounds,
                         modifier = imageModifier.graphicsLayer {
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
                             alpha = opacity.value
                             if (fitWindow) { scaleX = zoom; scaleY = zoom }
                             translationX = panX
