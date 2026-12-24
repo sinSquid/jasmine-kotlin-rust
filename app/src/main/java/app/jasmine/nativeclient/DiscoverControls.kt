@@ -1,5 +1,8 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -151,7 +154,19 @@ internal fun DiscoverFilterMenu(
         spacing = JasmineSelectSpacing.Dense,
         onExpandedChange = { if (it) onOpen() else onDismiss() },
         anchor = { current, enabled, open ->
-            DiscoverControlIcon(icon, "$label，$current", active = expanded, enabled = enabled, onClick = open)
+            if (selected == options.firstOrNull()?.first) {
+                DiscoverControlIcon(icon, "$label，$current", active = expanded, enabled = enabled, onClick = open)
+            } else {
+                val colors = MaterialTheme.colorScheme
+                Row(Modifier.heightIn(min = 48.dp).clickable(enabled = enabled, role = Role.Button, onClick = open)
+                    .semantics { contentDescription = "$label，$current"; stateDescription = if (expanded) "已展开" else "已收起" }
+                    .padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    JasmineIcon(icon, Modifier.size(18.dp), colors.primary)
+                    Text(current, style = MaterialTheme.typography.labelLarge, color = colors.primary, maxLines = 1)
+                    JasmineIcon(JasmineGlyph.Next, Modifier.size(12.dp).rotate(if (expanded) -90f else 90f), colors.primary)
+                }
+            }
         },
     ) { if (it != selected) onSelect(it) }
 }
@@ -211,7 +226,9 @@ private fun DiscoverWeeklySelect(label: String, options: List<Pair<String, Strin
     ) {
         Text(label, Modifier.width(48.dp), style = MaterialTheme.typography.labelLarge)
         BoxWithConstraints(Modifier.weight(1f)) {
+            var expanded by remember { mutableStateOf(false) }
             JasmineSelect(options, selected, width = maxWidth, spacing = JasmineSelectSpacing.Dense,
+                expanded = expanded, onExpandedChange = { expanded = it },
                 onSelect = onSelect, anchor = { current, enabled, open ->
                 OutlinedButton(
                     onClick = open,
@@ -221,7 +238,7 @@ private fun DiscoverWeeklySelect(label: String, options: List<Pair<String, Strin
                     contentPadding = PaddingValues(horizontal = 10.dp),
                 ) {
                     Text(current, Modifier.weight(1f).padding(end = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    JasmineIcon(JasmineGlyph.Next, Modifier.size(16.dp).rotate(90f))
+                    SettingsExpandArrow(expanded)
                 }
             })
         }

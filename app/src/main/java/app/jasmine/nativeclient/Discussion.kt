@@ -1,5 +1,6 @@
 package app.jasmine.nativeclient
 
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.platform.LocalDensity
@@ -46,9 +47,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -67,7 +66,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -245,9 +243,9 @@ internal fun Discussion(
                     items(threads) { thread ->
                         Spacer(Modifier.height(5.dp))
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        var expanded by remember(thread) { mutableStateOf(false) }
+                        var expanded by rememberSaveable(page, thread.first().id, thread.first().text) { mutableStateOf(false) }
                         for (comment in if (expanded) thread else thread.take(1)) {
-                            var visible by remember(comment) { mutableStateOf(!comment.spoiler) }
+                            var visible by rememberSaveable(page, comment.id, comment.text, comment.spoiler) { mutableStateOf(!comment.spoiler) }
                             Column(Modifier.padding(start = (comment.depth.coerceAtMost(2) * 12).dp, top = 8.dp, bottom = 8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     val avatar by produceState<Bitmap?>(null, gateway, comment.avatar) {
@@ -264,16 +262,17 @@ internal fun Discussion(
                                         else JasmineIcon(JasmineGlyph.Account, Modifier.size(16.dp),
                                             MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                    if (comment.user.isNotBlank()) Text(comment.user, style = MaterialTheme.typography.labelLarge,
+                                    Text(comment.user, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (account != null && comment.id != null) {
+                                        TextButton(enabled = !sending, onClick = {
+                                            reply = comment
+                                            scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
+                                        }) { Text("回复") }
+                                    }
                                 }
-                                if (visible) Text(comment.text, modifier = Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium) else TextButton(onClick = { visible = true }) { Text("显示剧透") }
-                                if (account != null && comment.id != null) {
-                                    TextButton(enabled = !sending, onClick = {
-                                        reply = comment
-                                        scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
-                                    }) { Text("回复") }
-                                }
+                                if (visible) Text(comment.text, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium)
+                                else TextButton(onClick = { visible = true }) { Text("显示剧透") }
                             }
                         }
                         if (thread.size > 1) TextButton(onClick = { expanded = !expanded }) {
@@ -285,40 +284,46 @@ internal fun Discussion(
         }
     }
     if (login) {
+        val authToast = remember { JasmineToastState() }
         val close = { login = false; password = "" }
+        fun submitLogin() {
+            if (sending || username.isBlank() || password.isEmpty()) return
+            val valid = runCatching {
+                URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null }
+            }.getOrDefault(false)
+            if (!valid) { authToast.show("请输入 HTTPS 网页线路", ToastTone.Failure); return }
+            sending = true
+            scope.launch {
+                try {
+                    webSession = gateway.discussionLogin(website.trim(), username, password)
+                    login = false
+                    password = ""
+                    toast.show("网页端已登录，可以提交评论。", ToastTone.Success)
+                } catch (canceled: CancellationException) { throw canceled }
+                catch (_: WebsiteVerificationRequired) { authToast.show(websiteVerificationMessage, ToastTone.Failure) }
+                catch (_: Exception) { authToast.show("网页登录失败，请检查线路或账号。", ToastTone.Failure) }
+                finally { sending = false }
+            }
+        }
         JasmineDialog(
-            title = "登录网页端发表评论",
+            title = "网页端登录", settingsWidth = true, toast = authToast,
             onDismissRequest = close,
             dismissEnabled = !sending,
             scrollable = true,
             actions = { dismiss ->
                 TextButton(enabled = !sending, onClick = dismiss) { Text("取消") }
-                Button(enabled = !sending && username.isNotBlank() && password.isNotEmpty(), onClick = {
-                    if (sending) return@Button
-                    val valid = runCatching {
-                        URI(website.trim()).let { it.scheme == "https" && it.host != null && it.userInfo == null }
-                    }.getOrDefault(false)
-                    if (!valid) { toast.show("请输入 HTTPS 网页线路", ToastTone.Failure); return@Button }
-                    sending = true
-                    scope.launch {
-                        try {
-                            webSession = gateway.discussionLogin(website.trim(), username, password)
-                            login = false
-                            toast.show("网页端已登录，可以提交评论。", ToastTone.Success)
-                        } catch (canceled: CancellationException) { throw canceled }
-                        catch (_: WebsiteVerificationRequired) { toast.show(websiteVerificationMessage, ToastTone.Failure) }
-                        catch (_: Exception) { toast.show("网页登录失败，请检查线路或账号。", ToastTone.Failure) }
-                        finally { sending = false; password = "" }
-                    }
-                }) { JasmineActionLabel("登录网页端", sending, "正在登录网页端") }
+                SettingsGlassButton("登录网页端", sending, "正在登录网页端",
+                    !sending && username.isNotBlank() && password.isNotEmpty(), Modifier.width(128.dp),
+                    accented = true, onClick = ::submitLogin)
             },
         ) {
-            OutlinedTextField(website, { website = it }, enabled = !sending, label = { Text("网页线路 HTTPS 地址") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(username, { username = it }, enabled = !sending, label = { Text("用户名") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(password, { password = it }, enabled = !sending, label = { Text("密码") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            Text("发表评论需要网页登录", style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LoginField("网页线路 HTTPS 地址", website, { website = it }, !sending, false, ::submitLogin, JasmineGlyph.Network)
+                LoginField("用户名", username, { username = it }, !sending, false, ::submitLogin)
+                LoginField("密码", password, { password = it }, !sending, true, ::submitLogin)
+            }
         }
     }
 }

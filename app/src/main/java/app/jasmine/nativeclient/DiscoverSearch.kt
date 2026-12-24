@@ -211,8 +211,10 @@ internal fun DiscoverSearch(
     onDismiss: () -> Unit,
     onSearch: (CatalogQuery.Search) -> Unit,
 ) {
+    val searchToast = remember { JasmineToastState() }
     JasmineModal(
         onDismissRequest = onDismiss,
+        overlay = { JasmineToastHost(searchToast, abovePanel = true) },
         visible = visible,
         layout = ModalLayout(
             width = ModalSize.Fraction(0.90f), height = ModalSize.Fraction(0.64f),
@@ -220,7 +222,7 @@ internal fun DiscoverSearch(
         ),
         glass = ModalGlassStyle(fillOpacity = 0.55f),
     ) {
-        DiscoverSearchContent(progress, account, current, directory, directoryFailed, directoryLoading, onRetryDirectory, onSearch)
+        DiscoverSearchContent(progress, account, current, directory, directoryFailed, directoryLoading, onRetryDirectory, onSearch, searchToast)
     }
 }
 
@@ -234,6 +236,7 @@ private fun DiscoverSearchContent(
     directoryLoading: Boolean,
     onRetryDirectory: () -> Unit,
     onSearch: (CatalogQuery.Search) -> Unit,
+    toast: JasmineToastState,
 ) {
     var input by remember(current) { mutableStateOf(current?.query.orEmpty()) }
     var field by remember(current) { mutableStateOf(current?.field ?: 0) }
@@ -244,9 +247,11 @@ private fun DiscoverSearchContent(
     var historyError by remember(account) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
-    LaunchedEffect(progress, account) {
+    var historyAttempt by remember(account) { mutableIntStateOf(0) }
+    LaunchedEffect(progress, account, historyAttempt) {
         try {
             history = progress.recentSearches(account)
+            historyError = false
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
@@ -282,7 +287,7 @@ private fun DiscoverSearchContent(
                             } catch (canceled: CancellationException) {
                                 throw canceled
                             } catch (_: Exception) {
-                                historyError = true
+                                toast.show("清空失败，搜索记录已保留", ToastTone.Failure)
                             } finally {
                                 clearing = false
                                 confirmClear = false
@@ -318,10 +323,10 @@ private fun DiscoverSearchContent(
                         HorizontalDivider(color = colors.outlineVariant)
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("搜索历史", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                            if (history.isNotEmpty()) ShelfIconButton(JasmineGlyph.Trash, "清空搜索历史",
+                            if (historyError) JasmineRetryIcon("搜索历史读取失败，点击重试") { historyAttempt++ }
+                            else if (history.isNotEmpty()) ShelfIconButton(JasmineGlyph.Trash, "清空搜索历史",
                                 tint = LocalActionIconColors.current.delete) { confirmClear = true }
                         }
-                        if (historyError) Text("搜索历史无法读取或清空", color = colors.error)
                         if (history.isNotEmpty()) SearchTermRow {
                             for (entry in history) SearchTerm(entry.query) {
                                 onSearch(CatalogQuery.Search(entry.query, entry.field, entry.order))
@@ -360,7 +365,7 @@ private fun SearchBlocks(
     } else {
         Column {
             groups.forEachIndexed { index, (group, tags) ->
-                if (index > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp),
+                if (index > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp),
                     color = colors.outlineVariant.copy(alpha = 0.65f))
                 Text(group, Modifier.semantics { heading() }, color = colors.onSurface,
                     style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)

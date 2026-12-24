@@ -22,7 +22,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.material3.IconButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Button
@@ -75,6 +74,7 @@ internal fun OfflineShelf(
     gateway: ReaderGateway,
     account: Long,
     busy: Boolean,
+    showSearch: Boolean, editSearch: () -> Unit, showQueue: Boolean, closeQueue: () -> Unit,
     open: (DownloadEntry) -> Unit,
     openDetails: (Long) -> Unit,
     retry: (DownloadKey) -> Unit,
@@ -91,8 +91,6 @@ internal fun OfflineShelf(
     var readFilter by rememberSaveable(account) { mutableStateOf("全部") }
     var sorting by rememberSaveable(account) { mutableStateOf("默认") }
     var loadedPreferences by remember(account) { mutableStateOf(false) }
-    var showQueue by remember { mutableStateOf(false) }
-    var showSearch by rememberSaveable(account) { mutableStateOf(false) }
     var catalogs by remember(account) { mutableStateOf(emptyMap<Long,List<Long>>()) }
     var recent by remember(account) { mutableStateOf(emptyMap<Long, Long>()) }
     val records by produceState(emptyList<ChapterRecord>(),progress,account) {
@@ -173,7 +171,7 @@ internal fun OfflineShelf(
     }
     var removal by remember(account) { mutableStateOf<OfflineRemoval?>(null) }
     var deleting by remember(account) { mutableStateOf(false) }
-    var failed by remember(account) { mutableStateOf(false) }
+    val deleteToast = remember(account) { JasmineToastState() }
     val colors = MaterialTheme.colorScheme
     val iconColors = LocalActionIconColors.current
     val canAct = !busy && !deleting
@@ -184,18 +182,16 @@ internal fun OfflineShelf(
         JasmineDialog(
             title = if (removing.entireBook) "删除离线漫画？" else "删除离线章节？",
             onDismissRequest = { removal = null },
-            dismissEnabled = !deleting,
+            dismissEnabled = !deleting, toast = deleteToast, scrollable = true,
             content = {
                 Text(if (removing.entireBook) "删除「$title」的全部 ${entriesToDelete.size} 个离线章节。"
                     else "「$title」将从离线书架移除。")
-                if (failed) Text("删除失败，请重试。", color = colors.error)
             },
             actions = { dismiss ->
                 TextButton(onClick = dismiss, enabled = !deleting) { Text("取消") }
                 Button(
                     onClick = {
                         deleting = true
-                        failed = false
                         scope.launch {
                             try {
                                 delete(entriesToDelete.map { it.key })
@@ -206,7 +202,7 @@ internal fun OfflineShelf(
                             } catch (canceled: CancellationException) {
                                 throw canceled
                             } catch (_: Exception) {
-                                failed = true
+                                deleteToast.show("删除失败，请重试", ToastTone.Failure)
                             } finally {
                                 deleting = false
                             }
@@ -219,14 +215,22 @@ internal fun OfflineShelf(
         )
     }
 
-    if (showQueue) DownloadQueue(entries, { showQueue=false }, pause, resume, cancel)
+    if (showQueue) DownloadQueue(entries, closeQueue, pause, resume, cancel)
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal=jasmineGutter),verticalAlignment=Alignment.CenterVertically) {
-            Text("离线书架",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
-            IconButton(onClick={showSearch=!showSearch},modifier=Modifier.semantics{contentDescription="搜索离线书架"}) {JasmineIcon(JasmineGlyph.Search)}
-            IconButton(onClick={showQueue=true},modifier=Modifier.semantics{contentDescription="下载队列"}) {JasmineIcon(JasmineGlyph.Download)}
+        fun search(value: String) {
+            query = value
+            listState.requestScrollToItem(0)
         }
-        if (showSearch) OfflineShelfSearch(query, { query = it })
+        if (showSearch) OfflineShelfSearch(query, ::search)
+        else if (query.isNotBlank()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = jasmineGutter), verticalAlignment = Alignment.CenterVertically) {
+                Text("搜索 · ${query.trim()}", modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp)
+                    .clickable(onClickLabel = "修改搜索词", onClick = editSearch).padding(vertical = 13.dp),
+                    color = colors.primary, style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                ShelfIconButton(JasmineGlyph.Close, "只清除搜索词") { search("") }
+            }
+        }
         Row(Modifier.fillMaxWidth().padding(horizontal = jasmineGutter), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(Modifier.weight(1f)) {
                 ShelfSelect("下载状态", JasmineGlyph.Download, downloadFilters, filter) { if (it != filter) { filter = it; listState.requestScrollToItem(0) } }
@@ -259,7 +263,7 @@ internal fun OfflineShelf(
         contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 12.dp + bottomPadding),
         verticalArrangement = Arrangement.Top,
     ) {
-        for (chapters in books) {
+        for ((bookIndex, chapters) in books.withIndex()) {
             val book = chapters.first()
             val albumId = book.key.album
             val expanded = albumId in expandedBooks
@@ -298,7 +302,6 @@ internal fun OfflineShelf(
                         }
                     }
                     ShelfIconButton(JasmineGlyph.BookTrash, "删除漫画 ${book.albumTitle}", canAct, iconColors.delete) {
-                        failed = false
                         removal = OfflineRemoval(allChapters, entireBook = true)
                     }
                 }
@@ -341,13 +344,14 @@ internal fun OfflineShelf(
                         Spacer(Modifier.width(48.dp))
                     }
                     ShelfIconButton(JasmineGlyph.Trash, "删除章节 ${chapter.chapterTitle}", canAct, iconColors.delete) {
-                        failed = false
                         removal = OfflineRemoval(listOf(chapter), entireBook = false)
                     }
                 }
-                HorizontalDivider(Modifier.padding(start = 24.dp), color = colors.outlineVariant.copy(alpha = 0.45f))
+                if (chapter.key != chapters.last().key) JasmineRowDivider(start = 48.dp)
             }
-            item(key = "divider:$albumId") { HorizontalDivider(color = colors.outlineVariant) }
+            if (bookIndex < books.lastIndex) item(key = "divider:$albumId") {
+                HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.72f))
+            }
         }
     }
     }
@@ -368,7 +372,13 @@ internal fun ShelfSelect(label: String, icon: JasmineGlyph, options: List<String
                 .padding(horizontal = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 JasmineIcon(icon, Modifier.size(16.dp), color = tint)
-                Text(current, if (compact) Modifier else Modifier.weight(1f), color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                val short = when {
+                    compact || selected != options.first() -> current
+                    label == "下载状态" -> "下载"
+                    label == "阅读状态" -> "阅读"
+                    else -> label
+                }
+                Text(short, if (compact) Modifier else Modifier.weight(1f), color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelMedium)
                 SettingsExpandArrow(expanded)
             }
