@@ -2,7 +2,6 @@ package app.jasmine.nativeclient
 
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -146,9 +145,10 @@ internal fun AlbumScreen(
         catch(e: CancellationException) {throw e}
         catch(_: Exception) {toast.show("章节目录保存失败",ToastTone.Failure)}
     }
-    val chapterRecords by produceState(emptyList<ChapterRecord>(),progress,account?.uid,album.id) {
-        ReadingProgress.changes.collect { value=progress.chapters(account?.uid,album.id) }
+    val chapterRead = rememberLocalRead(emptyList<ChapterRecord>(), ReadingProgress.changes, progress, account?.uid, album.id) {
+        progress.chapters(account?.uid, album.id)
     }
+    val chapterRecords = chapterRead.value
     var readFilter by rememberSaveable(album.id) { mutableStateOf("全部") }
     var batchMark by remember(album.id) { mutableStateOf(false) }
     val markToast = remember(album.id) { JasmineToastState() }
@@ -531,6 +531,9 @@ internal fun AlbumScreen(
                             JasmineIcon(JasmineGlyph.SortOrder, Modifier.size(16.dp), colors.primary)
                         }
                     }
+                }
+                if (chapterRead.failed) item {
+                    JasmineRetryIcon("章节记录读取失败，点击重试") { chapterRead.retry() }
                 }
                 items(chapters,key={it.id}) { chapter ->
                     Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 1.dp)) {

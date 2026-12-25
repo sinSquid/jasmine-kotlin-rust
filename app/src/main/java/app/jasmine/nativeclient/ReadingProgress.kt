@@ -3,9 +3,20 @@ package app.jasmine.nativeclient
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.Flow
 import android.database.sqlite.SQLiteOpenHelper
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 internal data class ReadingPosition(
@@ -38,7 +49,11 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createHistory(db)
-        if (oldVersion < 3) createChapterRecords(db)
+        if (oldVersion < 3) {
+            createChapterRecords(db)
+            db.execSQL("""INSERT INTO chapter_progress(account,album,chapter,page,updated)
+                SELECT account_id,album_id,chapter_id,page,updated_at FROM reading_progress""")
+        }
     }
 
     companion object { val changes = kotlinx.coroutines.flow.MutableStateFlow(0L) }
@@ -95,8 +110,12 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         db.beginTransaction()
         try {
             for (chapter in chapters) {
-                db.execSQL("INSERT OR IGNORE INTO chapter_progress(account,album,chapter,updated) VALUES(?,?,?,?)",
-                    arrayOf(account ?: 0L,album,chapter,System.currentTimeMillis()))
+                db.execSQL(
+                    """INSERT OR IGNORE INTO chapter_progress(account,album,chapter,updated,page)
+                        VALUES(?,?,?,?,COALESCE((SELECT page FROM reading_progress
+                        WHERE account_id=? AND album_id=? AND chapter_id=?),0))""",
+                    arrayOf<Any>(account ?: 0L, album, chapter, System.currentTimeMillis(), account ?: 0L, album, chapter),
+                )
                 db.execSQL("UPDATE chapter_progress SET is_read=? WHERE account=? AND album=? AND chapter=?",
                     arrayOf(if(read) 1 else 0,account ?: 0L,album,chapter))
             }
@@ -265,3 +284,42 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
 
 internal data class ChapterRecord(val album: Long, val chapter: Long, val page: Int, val read: Boolean, val updated: Long)
 internal data class PageBookmark(val chapter: Long, val page: Int, val title: String, val updated: Long = System.currentTimeMillis(), val previewPath: String? = null)
+
+internal class LocalRead<T>(initial: T) {
+    var value by mutableStateOf(initial)
+        private set
+    var failed by mutableStateOf(false)
+        private set
+    var revision by mutableIntStateOf(0)
+        private set
+
+    fun retry() { revision++ }
+
+    suspend fun refresh(read: suspend () -> T) {
+        try {
+            value = read()
+            failed = false
+        } catch (_: SQLiteException) {
+            failed = true
+        }
+    }
+}
+
+@Composable
+internal fun <T> rememberLocalRead(initial: T, changes: Flow<*>, vararg keys: Any?, read: suspend () -> T): LocalRead<T> {
+    val state = remember(*keys) { LocalRead(initial) }
+    val latestRead by rememberUpdatedState(read)
+    LaunchedEffect(state, state.revision) {
+        changes.collect { state.refresh(latestRead) }
+    }
+    return state
+}
+
+internal fun isAlbumRead(directory: List<Long>?, readChapters: Set<Long>): Boolean =
+    !directory.isNullOrEmpty() && directory.all { it in readChapters }
+
+internal suspend fun awaitReadingEnd(eligible: Boolean, mark: suspend () -> Unit) {
+    if (!eligible) return
+    delay(1000)
+    mark()
+}

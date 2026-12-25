@@ -67,6 +67,27 @@ internal object ReadQueue {
 }
 
 internal class PublicCache(private val root: File) {
+    private val versions = mutableMapOf<File, Long>()
+    private val invalidFiles = mutableSetOf<File>()
+
+    @Synchronized fun version(file: File): Long = versions[file] ?: 0L
+
+    @Synchronized fun invalidate(file: File) {
+        versions[file] = version(file) + 1
+        AtomicFile(file).delete()
+        if (file.exists()) invalidFiles.add(file)
+    }
+
+    @Synchronized fun readVersioned(file: File, version: Long): JSONObject? =
+        if (version(file) == version && file !in invalidFiles) read(file) else null
+
+    @Synchronized fun writeVersioned(file: File, version: Long, value: JSONObject): Boolean {
+        if (version(file) != version) return false
+        write(file, value)
+        invalidFiles.remove(file)
+        return true
+    }
+
     fun file(key: String): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
         return root.resolve(android.util.Base64.encodeToString(digest, 11))

@@ -18,6 +18,9 @@ internal object SessionVault {
 
     @Synchronized fun isCurrent(result: Verification) = active === result.owner && revision == result.revision
 
+    @Synchronized fun isExpired(owner: AccountSession): Boolean =
+        verification.value?.let { it.owner === owner && isCurrent(it) && it.status == LoginStatus.Expired } == true
+
     private val initialization = Mutex()
     private var initialized = false
     private var active: AccountSession? = null

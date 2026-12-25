@@ -35,7 +35,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -62,8 +61,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val downloadFilters = listOf("全部", "排队中", "下载中", "已暂停", "已完成", "失败", "待恢复")
-private val readingFilters = listOf("全部", "未读", "阅读中", "已读")
+private val downloadFilters = listOf("全部", "排队中", "下载中", "已暂停", "已完成", "失败", "待恢复", "删除中")
+private val readingFilters = listOf("全部", "未读", "阅读中", "已读", "全书已读")
 private val shelfSorts = listOf("默认", "最近下载", "最近阅读", "作品名")
 
 private data class OfflineRemoval(val entries: List<DownloadEntry>, val entireBook: Boolean)
@@ -83,23 +82,20 @@ internal fun OfflineShelf(
     progress: ReadingProgress, preferences: PrivatePreferences, pause: suspend (List<DownloadKey>) -> Unit,
     resume: suspend (List<DownloadKey>) -> Unit, cancel: suspend (List<DownloadKey>) -> Unit,
 ) {
-    val entries by produceState(emptyList<DownloadEntry>(), store, account) {
-        store.observe(account).collect { value = it }
+    val downloads = rememberLocalRead(emptyList<DownloadEntry>(), remember(store) { store.invalidations() }, store, account) {
+        withContext(Dispatchers.IO) { store.list(account) }
     }
+    val entries = downloads.value
     var query by rememberSaveable(account) { mutableStateOf("") }
     var filter by rememberSaveable(account) { mutableStateOf("全部") }
     var readFilter by rememberSaveable(account) { mutableStateOf("全部") }
     var sorting by rememberSaveable(account) { mutableStateOf("默认") }
     var loadedPreferences by remember(account) { mutableStateOf(false) }
-    var catalogs by remember(account) { mutableStateOf(emptyMap<Long,List<Long>>()) }
-    var recent by remember(account) { mutableStateOf(emptyMap<Long, Long>()) }
-    val records by produceState(emptyList<ChapterRecord>(),progress,account) {
-        ReadingProgress.changes.collect {
-            value = progress.chapters(account)
-            catalogs = progress.catalogs(account)
-            recent = progress.recentReadTimes(account)
-        }
+    val reading = rememberLocalRead(Triple(emptyList<ChapterRecord>(), emptyMap<Long, List<Long>>(), emptyMap<Long, Long>()),
+        ReadingProgress.changes, progress, account) {
+        Triple(progress.chapters(account), progress.catalogs(account), progress.recentReadTimes(account))
     }
+    val (records, catalogs, recent) = reading.value
     LaunchedEffect(account) {
         val raw = preferences.load("shelf:$account")
         runCatching { org.json.JSONObject(raw ?: "{}") }.getOrNull()?.let {
@@ -122,9 +118,13 @@ internal fun OfflineShelf(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val candidates = remember(groups, query, filter, readFilter, sorting, records, catalogs, recent) {
-        val states = records.associateBy { it.album to it.chapter }
+        val states = records.groupBy { it.album }.mapValues { (_, chapters) -> chapters.associateBy { it.chapter } }
         val matching = groups.mapNotNull { (album, chapters) ->
             if (!chapters.first().albumTitle.contains(query.trim(), ignoreCase = true)) return@mapNotNull null
+            val albumRecords = states[album].orEmpty()
+            val fullyRead = readFilter == "全书已读" && isAlbumRead(catalogs[album],
+                albumRecords.values.filter { it.read }.mapTo(hashSetOf()) { it.chapter })
+            if (readFilter == "全书已读" && !fullyRead) return@mapNotNull null
             val order = catalogs[album]?.withIndex()?.associate { it.value to it.index }.orEmpty()
             chapters.filter { chapter ->
                 val state = when (chapter.state) {
@@ -132,17 +132,18 @@ internal fun OfflineShelf(
                     "running" -> "下载中"
                     "paused" -> "已暂停"
                     "ready" -> "已完成"
-                    "failed" -> "失败"
+                    "failed", "damaged" -> "失败"
+                    "deleting" -> "删除中"
                     "account" -> "待恢复"
                     else -> ""
                 }
-                val record = states[album to chapter.key.chapter]
+                val record = albumRecords[chapter.key.chapter]
                 val reading = when {
                     record == null -> "未读"
                     record.read -> "已读"
                     else -> "阅读中"
                 }
-                (filter == "全部" || filter == state) && (readFilter == "全部" || readFilter == reading)
+                (filter == "全部" || filter == state) && (readFilter == "全部" || fullyRead || readFilter == reading)
             }.takeIf { it.isNotEmpty() }?.sortedWith(compareBy({ order[it.key.chapter] ?: Int.MAX_VALUE }, { it.key.chapter }))
         }
         val sorted = when (sorting) {
@@ -263,6 +264,13 @@ internal fun OfflineShelf(
         contentPadding = PaddingValues(start = jasmineGutter, end = jasmineGutter, top = 8.dp, bottom = 12.dp + bottomPadding),
         verticalArrangement = Arrangement.Top,
     ) {
+        if (downloads.failed || reading.failed) item(key = "local-read-retry") {
+            JasmineRetryIcon("书架读取失败，点击重试") {
+                if (downloads.failed) downloads.retry()
+                if (reading.failed) reading.retry()
+            }
+        }
+
         for ((bookIndex, chapters) in books.withIndex()) {
             val book = chapters.first()
             val albumId = book.key.album
@@ -310,6 +318,8 @@ internal fun OfflineShelf(
                 val (icon, description) = when (chapter.state) {
                     "ready" -> JasmineGlyph.Check to "已下载"
                     "failed" -> JasmineGlyph.Warning to "下载失败"
+                    "damaged" -> JasmineGlyph.Warning to "离线文件损坏"
+                    "deleting" -> JasmineGlyph.Warning to "删除未完成"
                     "paused" -> JasmineGlyph.Clock to "已暂停"
                     "account" -> JasmineGlyph.Lock to "账号或线路不匹配"
                     "running" -> JasmineGlyph.Download to "下载中"
@@ -336,6 +346,8 @@ internal fun OfflineShelf(
                         style = MaterialTheme.typography.bodyMedium)
                     if (chapter.state == "ready") {
                         ShelfIconButton(JasmineGlyph.Play, "离线阅读 ${chapter.chapterTitle}", canAct, iconColors.read) { open(chapter) }
+                    } else if (chapter.state == "damaged") {
+                        ShelfIconButton(JasmineGlyph.Refresh, "修复离线章节 ${chapter.chapterTitle}", canAct, iconColors.download) { retry(chapter.key) }
                     } else if (chapter.state == "failed") {
                         ShelfIconButton(JasmineGlyph.Refresh, "重试下载 ${chapter.chapterTitle}", canAct, iconColors.download) { retry(chapter.key) }
                     } else if (chapter.state in setOf("account","paused")) {

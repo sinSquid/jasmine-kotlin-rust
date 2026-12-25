@@ -70,7 +70,9 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
     }
     val current = if (keepEmpty == selected || selected in available) selected else available.firstOrNull()
     if (current == null) {
-        Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) { Text("暂无历史记录") }
+        Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) { if (readFailed) JasmineRetryIcon("历史记录加载失败，点击重试") { revision++ }
+            else Text("暂无历史记录")
+        }
         return
     }
     LaunchedEffect(current) { selected = current }
@@ -106,6 +108,7 @@ internal fun HistoryScreen(gateway: ReaderGateway, progress: ReadingProgress, ac
             }
         }
         HorizontalDivider()
+        if (readFailed) JasmineRetryIcon("历史记录加载失败，点击重试") { revision++ }
         if (current !in available) {
             Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) { Text("本类已清空", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {

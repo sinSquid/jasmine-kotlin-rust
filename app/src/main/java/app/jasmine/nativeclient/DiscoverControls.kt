@@ -60,7 +60,7 @@ internal class DiscoverWeeklyState(private val gateway: ReaderGateway, private v
 
     fun open() {
         isOpen = true
-        if (catalog == null) loadOptions()
+        loadOptions()
     }
 
     fun close() {
@@ -73,16 +73,8 @@ internal class DiscoverWeeklyState(private val gateway: ReaderGateway, private v
         failed = false
         scope.launch {
             try {
-                val options = gateway.weekly()
-                weeks = weekPairs(options, "categories", "time")
-                topics = weekPairs(options, "type", "title")
-                val firstWeek = weeks.firstOrNull()
-                val firstTopic = topics.firstOrNull()
-                if (firstWeek != null && firstTopic != null) {
-                    week = firstWeek.first
-                    topic = firstTopic.first
-                    catalog = CatalogState(gateway, scope, CatalogQuery.Weekly(week, topic)) {}.also { it.fetch() }
-                }
+                applyOptions(gateway.weekly())
+                gateway.refreshedWeekly()?.let(::applyOptions)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (_: Exception) {
@@ -91,6 +83,23 @@ internal class DiscoverWeeklyState(private val gateway: ReaderGateway, private v
                 loading = false
             }
         }
+    }
+
+    private fun applyOptions(options: JSONObject) {
+        val newWeeks = weekPairs(options, "categories", "time")
+        val newTopics = weekPairs(options, "type", "title")
+        check(newWeeks.isNotEmpty() && newTopics.isNotEmpty())
+        val selectedWeek = week.takeIf { id -> newWeeks.any { it.first == id } } ?: newWeeks.first().first
+        val selectedTopic = topic.takeIf { id -> newTopics.any { it.first == id } } ?: newTopics.first().first
+        weeks = newWeeks
+        topics = newTopics
+        if (catalog == null) {
+            catalog = CatalogState(gateway, scope, CatalogQuery.Weekly(selectedWeek, selectedTopic)) {}.also { it.fetch() }
+        } else if (week != selectedWeek || topic != selectedTopic) {
+            catalog?.submit(CatalogQuery.Weekly(selectedWeek, selectedTopic))
+        }
+        week = selectedWeek
+        topic = selectedTopic
     }
 
     fun selectWeek(value: String) {

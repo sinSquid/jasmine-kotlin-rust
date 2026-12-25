@@ -68,6 +68,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.URI
@@ -84,12 +87,14 @@ internal fun Discussion(
     listState: androidx.compose.foundation.lazy.LazyListState, tabsIndex: Int, overview: LazyListScope.() -> Unit,
 ) {
 
-    var rows by remember(album) { mutableStateOf<List<CommentLine>>(emptyList()) }
+    val pageRows = remember(gateway, album) { androidx.compose.runtime.mutableStateMapOf<Int, List<CommentLine>>() }
+    val rows = pageRows[page].orEmpty()
     var attempt by remember(album) { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf<CommentLine?>(null) }
+    var replyPage by remember { mutableIntStateOf(1) }
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     var focusReply by remember { mutableStateOf(false) }
@@ -109,11 +114,12 @@ internal fun Discussion(
         onPostingChanged(true)
         scope.launch {
             try {
-                gateway.publishComment(website.trim(), session, album, draft, reply?.id, reply?.username.orEmpty())
+                val target = reply
+                val sourcePage = if (target == null) 1 else replyPage
+                gateway.publishComment(website.trim(), session, album, draft, target?.id, target?.username.orEmpty(), sourcePage)
                 draft = ""
                 reply = null
-                rows = emptyList()
-                onPage(1)
+                onPage(sourcePage)
                 attempt++
                 toast.show("已提交评论", ToastTone.Success)
             } catch (canceled: CancellationException) { throw canceled }
@@ -129,12 +135,16 @@ internal fun Discussion(
         loading = true
         failed = false
         try {
-            fun display(data: JSONObject) {
-                val list = data.optJSONArray("list")
-                val number = list?.length() ?: 0
-                rows = buildList {
-                    for (index in 0 until number) list?.optJSONObject(index)?.let { addComments(it, this, 0) }
+            val version = gateway.commentVersion(album, page)
+            suspend fun display(data: JSONObject) {
+                val (number, parsed) = withContext(Dispatchers.Default) {
+                    val list = data.getJSONArray("list")
+                    list.length() to buildList {
+                        for (index in 0 until list.length()) addComments(list.getJSONObject(index), this, 0)
+                    }
                 }
+                if (gateway.commentVersion(album, page) != version) return
+                pageRows[page] = parsed
                 val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
                 val observedPageSize = if (page == 1 && number > 0) number else pageSize
                 val lastPage = total?.let { pageCountFor(it, observedPageSize) }
@@ -144,7 +154,7 @@ internal fun Discussion(
             }
             display(gateway.comments(album, page))
             loading = false
-            gateway.refreshedComments(album, page)?.let(::display)
+            gateway.refreshedComments(album, page)?.let { display(it) }
         } catch (canceled: CancellationException) {
             throw canceled
         } catch (_: Exception) {
@@ -222,12 +232,15 @@ internal fun Discussion(
                     }
                 }
             }
+            if (failed && pageRows.containsKey(page)) item {
+                JasmineRetryIcon("评论刷新失败，点击重试") { attempt++ }
+            }
             when {
-                loading -> item {
+                loading && !pageRows.containsKey(page) -> item {
                     Spacer(Modifier.height(5.dp))
                     DiscussionSkeleton()
                 }
-                failed -> item {
+                failed && !pageRows.containsKey(page) -> item {
                     Spacer(Modifier.height(5.dp))
                     Box(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
@@ -267,6 +280,7 @@ internal fun Discussion(
                                     if (account != null && comment.id != null) {
                                         TextButton(enabled = !sending, onClick = {
                                             reply = comment
+                                            replyPage = page
                                             scope.launch { listState.scrollToItem(tabsIndex + 1); focusReply = true }
                                         }) { Text("回复") }
                                     }
@@ -326,6 +340,17 @@ internal fun Discussion(
             }
         }
     }
+}
+
+internal fun validateCommentList(data: JSONObject) {
+    fun checkRows(rows: org.json.JSONArray, depth: Int) {
+        for (index in 0 until rows.length()) {
+            val item = rows.getJSONObject(index)
+            if (item.opt("content") !is String) throw JSONException("Missing comment content")
+            if (depth < 5 && !item.isNull("replys")) checkRows(item.getJSONArray("replys"), depth + 1)
+        }
+    }
+    checkRows(data.getJSONArray("list"), 0)
 }
 
 private fun addComments(item: JSONObject, rows: MutableList<CommentLine>, depth: Int) {
