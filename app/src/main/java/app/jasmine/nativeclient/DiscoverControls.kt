@@ -185,11 +185,14 @@ internal fun DiscoverWeeklyPanel(
     state: DiscoverWeeklyState,
     gateway: ReaderGateway,
     canOpen: Boolean,
+    openingAlbum: Long?,
+    cancelOpen: () -> Unit,
     onOpen: (Long, () -> Unit) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     JasmineModal(
         onDismissRequest = state::close,
+        onStartHide = cancelOpen,
         visible = state.isOpen,
         layout = ModalLayout(
             width = ModalSize.Fraction(0.90f), height = ModalSize.Fraction(0.90f),
@@ -218,7 +221,7 @@ internal fun DiscoverWeeklyPanel(
                 DiscoverWeeklySelect("类型", state.topics, state.topic, state::selectTopic)
                 CatalogGrid(
                     state = catalog, gateway = gateway, canOpen = canOpen && state.isOpen,
-                    columns = 3, autoLoad = true, horizontalPadding = 0.dp,
+                    columns = 3, autoLoad = true, openingAlbum = openingAlbum, horizontalPadding = 0.dp,
                     modifier = Modifier.weight(1f).padding(top = 6.dp), onOpen = onOpen,
                 )
             }

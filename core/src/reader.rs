@@ -1350,8 +1350,8 @@ struct ApiLogin {
 
 #[derive(Deserialize)]
 struct ApiCatalog {
-    #[serde(default, alias = "list")]
-    content: Vec<ApiCatalogItem>,
+    #[serde(alias = "list")]
+    content: Option<Vec<ApiCatalogItem>>,
     total: Option<Number>,
     redirect_aid: Option<Number>,
     folder_list: Option<Vec<ApiFavoriteFolder>>,
@@ -1372,6 +1372,7 @@ impl ApiCatalog {
             .transpose()?;
         let items = self
             .content
+            .ok_or(ReaderError::Response)?
             .into_iter()
             .map(|item| {
                 let id = item
@@ -1659,6 +1660,10 @@ mod tests {
         let empty: ApiCatalog =
             serde_json::from_value(serde_json::json!({"total": null, "content": []})).unwrap();
         assert!(empty.into_page().unwrap().items.is_empty());
+        let missing: ApiCatalog = serde_json::from_value(serde_json::json!({"total": 1})).unwrap();
+        assert!(matches!(missing.into_page(), Err(ReaderError::Response)));
+        let redirect: ApiCatalog = serde_json::from_value(serde_json::json!({"redirect_aid": "42"})).unwrap();
+        assert_eq!(redirect.redirect_aid.unwrap().value(), Some(42));
     }
 
     #[test]

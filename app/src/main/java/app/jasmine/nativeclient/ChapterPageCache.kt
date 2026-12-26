@@ -83,37 +83,9 @@ internal class ChapterPageCache(
     }
 
     private suspend fun location(index: Int): PageLocation = locations[index]?.takeIf { it.file.isFile }
-        ?: shared(index, locating) {
+        ?: sharedImageLoad(index, locating) {
             locations[index]?.takeIf { it.file.isFile } ?: files.withPermit { locate(index) }.also { locations[index] = it.copy(fromDisk = true) }
         }
-
-    private suspend fun <K : Any, V> shared(key: K, flights: ConcurrentHashMap<K, CompletableDeferred<V>>,
-        work: suspend () -> V): V {
-        val context = currentCoroutineContext()
-        while (true) {
-            context.ensureActive()
-            val pending = CompletableDeferred<V>()
-            val existing = flights.putIfAbsent(key, pending)
-            if (existing != null) {
-                try {
-                    return existing.await()
-                } catch (canceled: CancellationException) {
-                    // Only the caller that was canceled should stop. The owner has removed its flight.
-                    context.ensureActive()
-                    continue
-                }
-            }
-            try {
-                return work().also { pending.complete(it) }
-            } catch (error: Throwable) {
-                flights.remove(key, pending)
-                pending.completeExceptionally(error)
-                throw error
-            } finally {
-                flights.remove(key, pending)
-            }
-        }
-    }
 
     private suspend fun image(index: Int, width: Int, warming: Boolean = false, entryScope: CoroutineScope? = null): ReaderPage {
         peek(index, width)?.let { return it }
@@ -121,7 +93,7 @@ internal class ChapterPageCache(
         // Resolve before claiming the decode slot so a visible page can take over a warm file.
         val file = location(index)
         if (entryScope != null) prepareNextFile(entryScope, index + 1)
-        return shared(key, decoding) {
+        return sharedImageLoad(key, decoding) {
             peek(index, width) ?: run {
                 val page = try {
                     decodes.withPermit { decode(file, width) }
@@ -244,5 +216,33 @@ internal class ChapterPageCache(
         private val files = kotlinx.coroutines.sync.Semaphore(5)
         private val decodes = kotlinx.coroutines.sync.Semaphore(2)
         private val preloadIo = Dispatchers.IO.limitedParallelism(3)
+    }
+}
+
+internal suspend fun <K : Any, V> sharedImageLoad(key: K, flights: ConcurrentHashMap<K, CompletableDeferred<V>>,
+    work: suspend () -> V): V {
+    val context = currentCoroutineContext()
+    while (true) {
+        context.ensureActive()
+        val pending = CompletableDeferred<V>()
+        val existing = flights.putIfAbsent(key, pending)
+        if (existing != null) {
+            try {
+                return existing.await()
+            } catch (canceled: CancellationException) {
+                // Only the caller that was canceled should stop. The owner has removed its flight.
+                context.ensureActive()
+                continue
+            }
+        }
+        try {
+            return work().also { pending.complete(it) }
+        } catch (error: Throwable) {
+            flights.remove(key, pending)
+            pending.completeExceptionally(error)
+            throw error
+        } finally {
+            flights.remove(key, pending)
+        }
     }
 }

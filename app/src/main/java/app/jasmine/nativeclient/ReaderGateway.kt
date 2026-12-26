@@ -62,6 +62,12 @@ internal class ApiFailure(val kind: String, val code: Long?, val retryAfter: Str
         else -> "列表加载失败"
     }
 }
+internal fun requestPayload(request: JSONObject, session: JSONObject?): String {
+    // The same request can be retried anonymously after an authenticated attempt.
+    if (session == null) request.remove("session") else request.put("session", session)
+    return request.toString()
+}
+
 internal suspend fun readPublicAlbum(
     withSession: Boolean,
     onRejected: suspend (ApiFailure) -> Unit,
@@ -98,6 +104,13 @@ internal fun File.isWithin(root: File): Boolean {
 }
 
 internal class ReaderCache(private val directory: File) {
+    private data class AvatarKey(val account: Long?, val name: String)
+
+    fun loadAvatar(account: Long?, name: String, decode: (File) -> Bitmap?): Bitmap? = read(account) { path ->
+        val key = AvatarKey(account, name)
+        bitmaps.get(key) ?: decode(path)?.also { bitmaps.put(key, it) }
+    }
+
     private data class CoverKey(val account: Long?, val id: Long, val size: IntSize)
 
     private val access = ReentrantReadWriteLock(true)
@@ -490,11 +503,15 @@ internal class ReaderGateway(
         snapshot?.images?.clear()
     }
 
-    suspend fun avatar(name: String): Bitmap? = withContext(artworkIo) {
-        val context = currentCoroutineContext()
-        context.ensureActive()
-        cache.read(session?.uid) { directory ->
-            decodeArtwork(JSONObject().put("method", "avatar").put("name", name), directory, 160, 160) { context.ensureActive() }
+    private val pendingAvatars = ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
+
+    suspend fun avatar(name: String): Bitmap? = sharedImageLoad(name, pendingAvatars) {
+        withContext(artworkIo) {
+            val context = currentCoroutineContext()
+            context.ensureActive()
+            cache.loadAvatar(session?.uid, name) { directory ->
+                decodeArtwork(JSONObject().put("method", "avatar").put("name", name), directory, 160, 160) { context.ensureActive() }
+            }
         }
     }
 
@@ -519,6 +536,9 @@ internal class ReaderGateway(
         while (options.outWidth / sample > maxWidth || options.outHeight / sample > maxHeight) sample *= 2
         return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
     }
+
+    suspend fun backgroundChapter(album: Long, chapter: Long): Chapter =
+        ReadQueue.backgroundChapter { chapter(album, chapter) }
 
     suspend fun chapter(album: Long, chapter: Long): Chapter = measuredApi(
         "chapter", JSONObject().put("method", "chapter").put("album", album).put("chapter", chapter),
@@ -900,8 +920,7 @@ internal class ReaderGateway(
                 } else throw ApiFailure("http", 429)
             }
         }
-        if (snapshot != null) request.put("session", snapshot.payload)
-        val response = NativeCore.request(request.toString(), size) ?: throw IOException("reader unavailable")
+        val response = NativeCore.request(requestPayload(request, snapshot?.payload), size) ?: throw IOException("reader unavailable")
         val parsed = JSONObject(response)
         if (snapshot != null) SessionVault.accept(snapshot, parsed)
         onTiming?.invoke(parsed.optJSONObject("timing"))

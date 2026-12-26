@@ -11,6 +11,8 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 internal object ApiRoutes {
     private class State {
@@ -54,6 +56,11 @@ internal object ApiRoutes {
 }
 
 internal object ReadQueue {
+    // A prefetch or a download must never occupy both public API workers.
+    private val backgroundChapters = Semaphore(1)
+    suspend fun <T> backgroundChapter(action: suspend () -> T): T =
+        backgroundChapters.withPermit { action() }
+
     private val sequence = AtomicLong()
     private class Task(val rank: Int, val work: Runnable) : Runnable, Comparable<Task> {
         val order = sequence.incrementAndGet()

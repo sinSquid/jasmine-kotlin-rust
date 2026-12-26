@@ -72,7 +72,7 @@ internal fun OfflineShelf(
     store: OfflineStore,
     gateway: ReaderGateway,
     account: Long,
-    busy: Boolean,
+    busy: Boolean, active: Boolean,
     showSearch: Boolean, editSearch: () -> Unit, showQueue: Boolean, closeQueue: () -> Unit,
     open: (DownloadEntry) -> Unit,
     openDetails: (Long) -> Unit,
@@ -82,7 +82,7 @@ internal fun OfflineShelf(
     progress: ReadingProgress, preferences: PrivatePreferences, pause: suspend (List<DownloadKey>) -> Unit,
     resume: suspend (List<DownloadKey>) -> Unit, cancel: suspend (List<DownloadKey>) -> Unit,
 ) {
-    val downloads = rememberLocalRead(emptyList<DownloadEntry>(), remember(store) { store.invalidations() }, store, account) {
+    val downloads = rememberLocalRead(emptyList<DownloadEntry>(), remember(store) { store.invalidations() }, store, account, active = active) {
         withContext(Dispatchers.IO) { store.list(account) }
     }
     val entries = downloads.value
@@ -92,7 +92,7 @@ internal fun OfflineShelf(
     var sorting by rememberSaveable(account) { mutableStateOf("默认") }
     var loadedPreferences by remember(account) { mutableStateOf(false) }
     val reading = rememberLocalRead(Triple(emptyList<ChapterRecord>(), emptyMap<Long, List<Long>>(), emptyMap<Long, Long>()),
-        ReadingProgress.changes, progress, account) {
+        ReadingProgress.changes, progress, account, active = active) {
         Triple(progress.chapters(account), progress.catalogs(account), progress.recentReadTimes(account))
     }
     val (records, catalogs, recent) = reading.value
@@ -139,7 +139,7 @@ internal fun OfflineShelf(
                 }
                 val record = albumRecords[chapter.key.chapter]
                 val reading = when {
-                    record == null -> "未读"
+                    record == null || record.explicitlyUnread -> "未读"
                     record.read -> "已读"
                     else -> "阅读中"
                 }

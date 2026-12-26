@@ -396,7 +396,7 @@ private val periods = listOf("a" to "不限时间", "t" to "日榜", "w" to "周
 @Composable
 internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen: Boolean,
     onSearch: (() -> Unit)? = null, onReauthenticate: (() -> Unit)? = null, bottomPadding: Dp = 0.dp,
-    openingAlbum: Long? = null, statusBarInset: Dp = 0.dp,
+    openingAlbum: Long? = null, statusBarInset: Dp = 0.dp, cancelWeeklyOpen: () -> Unit = {},
     onOpen: (Long, () -> Unit) -> Unit) {
     val weeklyControls = if (onSearch != null) state.weekly else null
     var filterMenu by remember(state) { mutableStateOf<JasmineGlyph?>(null) }
@@ -404,7 +404,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
     val browse = state.browseQuery
     val favorites = state.query as? CatalogQuery.Favorites
     if (weeklyControls != null) {
-        DiscoverWeeklyPanel(weeklyControls, gateway, canOpen, onOpen)
+        DiscoverWeeklyPanel(weeklyControls, gateway, canOpen, openingAlbum, cancelWeeklyOpen, onOpen)
     }
 
     val blurBackdrop = canBlurBackdrop && filterMenu != null
@@ -575,7 +575,7 @@ internal fun CatalogScreen(state: CatalogState, gateway: ReaderGateway, canOpen:
                 CatalogGrid(
                     state, gateway, canOpen, columns = 4, autoLoad = true,
                     modifier = Modifier.fillMaxSize().then(capture), onReauthenticate = onReauthenticate,
-                    topPadding = topPadding, bottomPadding = bottomPadding, onOpen = onOpen,
+                    topPadding = topPadding, bottomPadding = bottomPadding, openingAlbum = openingAlbum, onOpen = onOpen,
                 )
             }.single().measure(constraints)
             layout(constraints.maxWidth, constraints.maxHeight) {

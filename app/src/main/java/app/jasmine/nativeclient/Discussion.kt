@@ -163,6 +163,7 @@ internal fun Discussion(
             loading = false
         }
     }
+    var expandedThreads by rememberSaveable(album) { mutableStateOf(emptyList<String>()) }
     val threads = remember(rows) {
         buildList<List<CommentLine>> {
             var start = 0
@@ -253,19 +254,26 @@ internal fun Discussion(
                     Text("暂无评论", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } }
                 else -> {
-                    items(threads) { thread ->
-                        Spacer(Modifier.height(5.dp))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        var expanded by rememberSaveable(page, thread.first().id, thread.first().text) { mutableStateOf(false) }
-                        for (comment in if (expanded) thread else thread.take(1)) {
+                    threads.forEachIndexed { threadIndex, thread ->
+                        val root = thread.first()
+                        val prefix = "$page:$threadIndex:${root.id}"
+                        val expanded = prefix in expandedThreads
+                        items(if (expanded) thread.size else 1, key = { "$prefix:$it" }) { index ->
+                            val comment = thread[index]
+                            if (index == 0) {
+                                Spacer(Modifier.height(5.dp))
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
                             var visible by rememberSaveable(page, comment.id, comment.text, comment.spoiler) { mutableStateOf(!comment.spoiler) }
                             Column(Modifier.padding(start = (comment.depth.coerceAtMost(2) * 12).dp, top = 8.dp, bottom = 8.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    val avatar by produceState<Bitmap?>(null, gateway, comment.avatar) {
-                                        if (comment.avatar.isNotBlank()) {
-                                            value = try { gateway.avatar(comment.avatar) }
-                                            catch (canceled: CancellationException) { throw canceled }
-                                            catch (_: Exception) { null }
+                                    val avatar by androidx.compose.runtime.key(gateway, comment.avatar) {
+                                        produceState<Bitmap?>(null) {
+                                            if (comment.avatar.isNotBlank()) {
+                                                value = try { gateway.avatar(comment.avatar) }
+                                                catch (canceled: CancellationException) { throw canceled }
+                                                catch (_: Exception) { null }
+                                            }
                                         }
                                     }
                                     Box(Modifier.size(32.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant),
@@ -288,9 +296,13 @@ internal fun Discussion(
                                 if (visible) Text(comment.text, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodyMedium)
                                 else TextButton(onClick = { visible = true }) { Text("显示剧透") }
                             }
-                        }
-                        if (thread.size > 1) TextButton(onClick = { expanded = !expanded }) {
-                            Text(if (expanded) "收起回复" else "查看 ${thread.size - 1} 条回复")
+                            if (thread.size > 1 && (!expanded || index == thread.lastIndex)) {
+                                TextButton(onClick = {
+                                    expandedThreads = if (expanded) expandedThreads - prefix else expandedThreads + prefix
+                                }) {
+                                    Text(if (expanded) "收起回复" else "查看 ${thread.size - 1} 条回复")
+                                }
+                            }
                         }
                     }
                 }

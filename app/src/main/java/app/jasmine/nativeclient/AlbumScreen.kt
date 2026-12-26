@@ -96,9 +96,16 @@ internal class EntryImageFailure(cause: Exception) : Exception(cause)
 
 private class ChapterOpening(val targetId: Long, val open: suspend () -> Unit)
 
+internal class AuthorLists(val scope: kotlinx.coroutines.CoroutineScope) {
+    val entries = mutableMapOf<String, Pair<CatalogState, LazyListState>>()
+}
+
 @Composable
 internal fun AlbumScreen(
     album: Album,
+    authorLists: AuthorLists,
+    active: Boolean,
+    pendingDownload: Long?,
     onRelated: (CatalogItem) -> Unit,
     progress: ReadingProgress,
     toast: JasmineToastState,
@@ -145,7 +152,7 @@ internal fun AlbumScreen(
         catch(e: CancellationException) {throw e}
         catch(_: Exception) {toast.show("章节目录保存失败",ToastTone.Failure)}
     }
-    val chapterRead = rememberLocalRead(emptyList<ChapterRecord>(), ReadingProgress.changes, progress, account?.uid, album.id) {
+    val chapterRead = rememberLocalRead(emptyList<ChapterRecord>(), ReadingProgress.changes, progress, account?.uid, album.id, active = active) {
         progress.chapters(account?.uid, album.id)
     }
     val chapterRecords = chapterRead.value
@@ -155,11 +162,13 @@ internal fun AlbumScreen(
     var marking by remember { mutableStateOf(false) }
     var chapterMenu by remember { mutableStateOf<ChapterLink?>(null) }
     val recordsById = remember(chapterRecords) { chapterRecords.associateBy { it.chapter } }
-    val filtered = album.chapters.filter { when(readFilter) {
-        "未读" -> recordsById[it.id]?.read != true
-        "已读" -> recordsById[it.id]?.read == true
-        else -> true
-    } }
+    val filtered = remember(album.chapters, recordsById, readFilter) {
+        when (readFilter) {
+            "未读" -> album.chapters.filter { recordsById[it.id]?.read != true }
+            "已读" -> album.chapters.filter { recordsById[it.id]?.read == true }
+            else -> album.chapters
+        }
+    }
     val totalPages = pageCountFor(filtered.size, chapterPageSize)
     val page = chapterPage.coerceIn(1, totalPages)
     val start = (page - 1) * chapterPageSize
@@ -362,15 +371,14 @@ internal fun AlbumScreen(
             }
         }
     }
-    val authorLists = remember(gateway, album.id) { mutableMapOf<String, Pair<CatalogState, LazyListState>>() }
     var selectedAuthor by rememberSaveable(album.id) { mutableStateOf<String?>(null) }
     if (detailTab >= 2) {
         val author = if (detailTab == 2) {
             selectedAuthor?.takeIf { it in album.authors } ?: album.authors.firstOrNull()
         } else null
         val entry = author?.let { name ->
-            authorLists.getOrPut(name) {
-                CatalogState(gateway, scope, CatalogQuery.Search(name, 2, "mr"),
+            authorLists.entries.getOrPut(name) {
+                CatalogState(gateway, authorLists.scope, CatalogQuery.Search(name, 2, "mr"),
                     onError = { toast.show(it, ToastTone.Failure) }, onSearch = {}) to LazyListState()
             }
         }
@@ -552,21 +560,22 @@ internal fun AlbumScreen(
                                 Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {
                                     stateDescription = when {
                                         record?.read == true -> "已读"
-                                        record != null -> "阅读中"
+                                        record != null && !record.explicitlyUnread -> "阅读中"
                                         else -> "未读"
                                     }
                                 }, verticalAlignment = Alignment.CenterVertically) {
                                     Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                                         if (record?.read == true) JasmineIcon(JasmineGlyph.Check, Modifier.size(14.dp),
                                             LocalActionIconColors.current.read)
-                                        else if (record != null) Box(Modifier.size(6.dp)
+                                        else if (record != null && !record.explicitlyUnread) Box(Modifier.size(6.dp)
                                             .background(colors.primary, androidx.compose.foundation.shape.CircleShape))
                                     }
                                     Text(chapter.title, Modifier.weight(1f), style = detailChapterTextStyle(),
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                            AlbumDownloadIcon(JasmineGlyph.Download, "下载章节 ${chapter.title}", enabled) { onDownload(listOf(chapter)) }
+                            AlbumDownloadIcon(JasmineGlyph.Download, "下载章节 ${chapter.title}", enabled,
+                                waiting = pendingDownload == chapter.id) { onDownload(listOf(chapter)) }
                         }
                         if (chapter.id != chapters.last().id) JasmineRowDivider(start = 70.dp)
                     }
@@ -598,11 +607,11 @@ private fun AlbumSearchTerms(
 
 @Composable
 private fun AlbumDownloadIcon(icon: JasmineGlyph, description: String, enabled: Boolean, count: Int = 0,
-    iconSize: androidx.compose.ui.unit.Dp = 20.dp, onClick: () -> Unit) {
+    iconSize: androidx.compose.ui.unit.Dp = 20.dp, waiting: Boolean = false, onClick: () -> Unit) {
     val colors = LocalActionIconColors.current
     AlbumActionIcon(icon, description, enabled,
         if (icon == JasmineGlyph.DownloadBatch) colors.downloadBatch else colors.download,
-        count = count, iconSize = iconSize, onClick = onClick)
+        count = count, iconSize = iconSize, waiting = waiting, onClick = onClick)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -621,7 +630,7 @@ private fun AlbumActionIcon(
         IconButton(onClick = onClick, enabled = enabled,
             modifier = Modifier.size(48.dp).semantics { contentDescription = label }) {
             if (waiting && loadingHasWaited(150)) {
-                JasmineLoadingDots("正在$description")
+                JasmineLoadingDots("正在$description", delayMillis = 0)
             } else {
                 BadgedBox(badge = { if (count > 0) Badge { Text(count.toString()) } }) {
                     val base = if (enabled && emphasized) Modifier.size(32.dp)
@@ -694,8 +703,8 @@ private fun AlbumStatistics(album: Album, enabled: Boolean, busy: Boolean, onLik
                         androidx.compose.animation.core.tween(180), label = "Like tint")
                     val scale by androidx.compose.animation.core.animateFloatAsState(if (busy) 0.86f else 1f,
                         androidx.compose.animation.core.tween(180), label = "Like size")
-                    Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
-                        if (busy && loadingHasWaited(150)) JasmineLoadingDots("正在更新喜欢状态", 16.dp)
+                    Box(Modifier.width(28.dp).height(16.dp), contentAlignment = Alignment.CenterEnd) {
+                        if (busy && loadingHasWaited(150)) JasmineLoadingDots("正在更新喜欢状态", delayMillis = 0)
                         else JasmineIcon(glyph, Modifier.size(16.dp).graphicsLayer { scaleX = scale; scaleY = scale }, color)
                     }
                 } else JasmineIcon(glyph, Modifier.size(16.dp), tint)

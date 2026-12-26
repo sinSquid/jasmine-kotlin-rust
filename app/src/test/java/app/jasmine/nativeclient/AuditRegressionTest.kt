@@ -16,12 +16,40 @@ import org.junit.Test
 
 class AuditRegressionTest {
     @Test
+    fun backgroundChaptersLeaveRoomForAnInteractiveRequest() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val first = launch {
+            ReadQueue.backgroundChapter {
+                kotlinx.coroutines.withContext(ReadQueue.dispatcher(0)) {
+                    started.complete(Unit)
+                    runBlocking { release.await() }
+                }
+            }
+        }
+        try {
+            withTimeout(2000) { started.await() }
+            val second = launch(start = CoroutineStart.UNDISPATCHED) {
+                ReadQueue.backgroundChapter { assertTrue(release.isCompleted) }
+            }
+            withTimeout(2000) {
+                kotlinx.coroutines.withContext(ReadQueue.dispatcher(0)) { assertFalse(second.isCompleted) }
+            }
+        } finally {
+            release.complete(Unit)
+            first.join()
+        }
+    }
+
+    @Test
     fun rejectedSessionFallsBackToAnonymousDetails() {
         val calls = mutableListOf<Boolean>()
+        val request = JSONObject().put("method", "album").put("id", 42)
         var rejection: Long? = null
         val result = runBlocking {
             readPublicAlbum(true, { rejection = it.code }) { authenticated ->
-                calls.add(authenticated)
+                val payload = requestPayload(request, if (authenticated) JSONObject().put("uid", 7) else null)
+                calls.add(JSONObject(payload).has("session"))
                 if (authenticated) throw ApiFailure("http", 401)
                 JSONObject().put("id", 42).put("favorite", false).put("liked", false)
             }

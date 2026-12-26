@@ -101,7 +101,13 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         readableDatabase.rawQuery("SELECT album,chapter,page,is_read,updated FROM chapter_progress WHERE account=?" +
             (if (album == null) "" else " AND album=?"),
             listOfNotNull((account ?: 0L).toString(), album?.toString()).toTypedArray()).use { c ->
-            buildList { while(c.moveToNext()) add(ChapterRecord(c.getLong(0),c.getLong(1),c.getInt(2),c.getInt(3)!=0,c.getLong(4))) }
+            buildList {
+                while (c.moveToNext()) {
+                    val status = c.getInt(3)
+                    add(ChapterRecord(c.getLong(0), c.getLong(1), c.getInt(2), status == 1, c.getLong(4),
+                        explicitlyUnread = status == -1))
+                }
+            }
         }
     }
 
@@ -117,7 +123,8 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
                     arrayOf<Any>(account ?: 0L, album, chapter, System.currentTimeMillis(), account ?: 0L, album, chapter),
                 )
                 db.execSQL("UPDATE chapter_progress SET is_read=? WHERE account=? AND album=? AND chapter=?",
-                    arrayOf(if(read) 1 else 0,account ?: 0L,album,chapter))
+                    // -1 is explicitly unread. A real visit clears this flag without losing the saved page.
+                    arrayOf(if (read) 1 else -1, account ?: 0L, album, chapter))
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
@@ -225,6 +232,7 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             for (row in batch.rows) db.insertWithOnConflict(batch.group.table, null, row, SQLiteDatabase.CONFLICT_IGNORE)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        if (batch.group == HistoryGroup.Reading) changes.update { it + 1 }
     }
 
     suspend fun save(account: Long?, position: ReadingPosition) = withContext(Dispatchers.IO) {
@@ -242,8 +250,8 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
             check(db.insertWithOnConflict("reading_progress", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
             db.execSQL("INSERT OR IGNORE INTO chapter_progress(account,album,chapter,updated) VALUES(?,?,?,?)",
                 arrayOf(account ?: 0L,position.albumId,position.chapterId,System.currentTimeMillis()))
-            db.execSQL("UPDATE chapter_progress SET page=?,updated=? WHERE account=? AND album=? AND chapter=?",
-                arrayOf(position.page,System.currentTimeMillis(),account ?: 0L,position.albumId,position.chapterId))
+            db.execSQL("UPDATE chapter_progress SET page=?,updated=?,is_read=CASE WHEN is_read=-1 THEN 0 ELSE is_read END WHERE account=? AND album=? AND chapter=?",
+                arrayOf<Any>(position.page, System.currentTimeMillis(), account ?: 0L, position.albumId, position.chapterId))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         changes.update { it + 1 }
@@ -282,7 +290,7 @@ internal class ReadingProgress(context: Context) : SQLiteOpenHelper(context.appl
         }
 }
 
-internal data class ChapterRecord(val album: Long, val chapter: Long, val page: Int, val read: Boolean, val updated: Long)
+internal data class ChapterRecord(val album: Long, val chapter: Long, val page: Int, val read: Boolean, val updated: Long, val explicitlyUnread: Boolean = false)
 internal data class PageBookmark(val chapter: Long, val page: Int, val title: String, val updated: Long = System.currentTimeMillis(), val previewPath: String? = null)
 
 internal class LocalRead<T>(initial: T) {
@@ -306,11 +314,11 @@ internal class LocalRead<T>(initial: T) {
 }
 
 @Composable
-internal fun <T> rememberLocalRead(initial: T, changes: Flow<*>, vararg keys: Any?, read: suspend () -> T): LocalRead<T> {
+internal fun <T> rememberLocalRead(initial: T, changes: Flow<*>, vararg keys: Any?, active: Boolean = true, read: suspend () -> T): LocalRead<T> {
     val state = remember(*keys) { LocalRead(initial) }
     val latestRead by rememberUpdatedState(read)
-    LaunchedEffect(state, state.revision) {
-        changes.collect { state.refresh(latestRead) }
+    LaunchedEffect(state, state.revision, active) {
+        if (active) changes.collect { state.refresh(latestRead) }
     }
     return state
 }

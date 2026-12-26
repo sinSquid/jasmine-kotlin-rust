@@ -86,9 +86,13 @@ class AuditSqliteTest(unittest.TestCase):
                 db.execute(update, (1, account, 4, 10))
             db.execute("UPDATE reading_progress SET page=19 WHERE account_id=1")
             db.execute(insert, (1, 4, 10, 2, 1, 4, 10))
-            db.execute(update, (0, 1, 4, 10))
+            db.execute(update, (-1, 1, 4, 10))
             self.assertEqual(db.execute("SELECT account,page,is_read FROM chapter_progress ORDER BY account").fetchall(),
-                             [(1, 17, 0), (2, 3, 1), (3, 0, 1), (4, 0, 1)])
+                             [(1, 17, -1), (2, 3, 1), (3, 0, 1), (4, 0, 1)])
+            save = re.search(r'"(UPDATE chapter_progress SET page=.*?)"', PROGRESS).group(1)
+            db.execute(save, (17, 3, 1, 4, 10))
+            self.assertEqual(db.execute("SELECT page,is_read FROM chapter_progress WHERE account=1").fetchone(),
+                             (17, 0))
 
 
 if __name__ == "__main__":
