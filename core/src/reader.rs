@@ -16,7 +16,7 @@ use std::io::{self, Read, Seek};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-mod resources;
+pub(crate) mod resources;
 use resources::ImageBudget;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
@@ -568,8 +568,8 @@ impl ReaderClient {
         }
         let check = || self.read_api("favorite", &[("page", "1"), ("folder_id", "0"), ("o", "mr")]);
         match check() {
-            Err(ReaderError::Http(401)) => {
-                // Retry only this read, without anonymous cookies from a rejected response.
+            Err(ReaderError::Http(401) | ReaderError::Service(401)) => {
+                // Recheck either form of 401 without cookies issued by the rejected read.
                 session_jar::take_changes();
                 session_jar::take_base();
                 check()?;
@@ -2394,20 +2394,26 @@ mod tests {
 
     #[test]
     fn fresh_login_discards_anonymous_avs_and_restores_server_cookie() {
-        restored_login_check(0);
+        restored_login_check(0, false);
     }
 
     #[test]
     fn restored_login_survives_one_http_401() {
-        restored_login_check(1);
+        restored_login_check(1, false);
     }
 
     #[test]
     fn restored_login_rejects_repeated_http_401() {
-        restored_login_check(2);
+        restored_login_check(2, false);
     }
 
-    fn restored_login_check(rejections: usize) {
+    #[test]
+    fn restored_login_rechecks_service_401_before_expiring() {
+        restored_login_check(1, true);
+        restored_login_check(2, true);
+    }
+
+    fn restored_login_check(rejections: usize, service_code: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
@@ -2441,7 +2447,12 @@ mod tests {
                         assert_eq!(cookie.split("; ").filter(|c| c.starts_with("AVS=")).collect::<Vec<_>>(), ["AVS=valid"]);
                         assert!(cookie.contains("site=keep"));
                         if step < 2 + rejections {
-                            write!(socket, "HTTP/1.1 401 Unauthorized\r\nSet-Cookie: AVS=anonymous; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            let (status, body) = if service_code {
+                                ("200 OK", r#"{"code":401}"#)
+                            } else {
+                                ("401 Unauthorized", "")
+                            };
+                            write!(socket, "HTTP/1.1 {status}\r\nSet-Cookie: AVS=anonymous; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                             continue;
                         }
                         (r#"{"list":[],"total":0}"#, "")
@@ -2458,7 +2469,9 @@ mod tests {
         assert!(serialized.to_lowercase().contains("max-age=604800"));
         let restored = serde_json::from_str(&serialized).unwrap();
         let result = ReaderClient::with_session(&origin, &origin, None, Some(&restored)).unwrap().validate_session();
-        if rejections == 2 {
+        if rejections == 2 && service_code {
+            assert!(matches!(result, Err(ReaderError::Service(401))));
+        } else if rejections == 2 {
             assert!(matches!(result, Err(ReaderError::Http(401))));
         } else {
             result.unwrap();

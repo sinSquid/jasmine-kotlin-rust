@@ -10,6 +10,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlin.random.Random
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
@@ -120,34 +122,47 @@ internal class ReaderCache(private val directory: File) {
     private data class CoverKey(val account: Long?, val id: Long, val size: IntSize)
 
     private val access = ReentrantReadWriteLock(true)
-    private class BitmapStore(private val limit: Int) {
-        private val values = LinkedHashMap<Any, Bitmap>(16, 0.75f, true)
-        private val preferred = mutableMapOf<Any, Set<Any>>()
-        private val nearest = mutableMapOf<Any, List<Any>>()
-        private var bytes = 0L
+    val bitmaps = ReaderBitmaps()
+    var budget by androidx.compose.runtime.mutableStateOf(ReaderBudget.Tight)
+        private set
+    var foreground by androidx.compose.runtime.mutableStateOf(true)
+    var networkLimit by androidx.compose.runtime.mutableIntStateOf(6)
+        private set
+    private var timeouts = 0
+    private var reducedUntil = 0L
+    private var lastUpgrade = 0L
 
-        @Synchronized fun get(key: Any): Bitmap? = values[key]
-        @Synchronized fun hasRoom(size: Long) = size <= limit - bytes
-        @Synchronized fun put(key: Any, bitmap: Bitmap) {
-            bytes -= values.remove(key)?.allocationByteCount ?: 0
-            values[key] = bitmap
-            bytes += bitmap.allocationByteCount
-            while (bytes > limit && values.isNotEmpty()) {
-                val protectedKeys = preferred.values.flatten().toSet()
-                val nearby = nearest.values.flatten().toSet()
-                val victim = values.keys.firstOrNull { it !in protectedKeys && it !in nearby }
-                    ?: values.keys.firstOrNull { it !in nearby } ?: values.keys.first()
-                bytes -= values.remove(victim)!!.allocationByteCount
+    fun setBudget(next: ReaderBudget, initial: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (next > budget && !initial && now - lastUpgrade < 15_000) return
+        if (next != budget || initial) {
+            val selected = if (!initial && next > budget) ReaderBudget.entries[budget.ordinal + 1] else next
+            budget = selected
+            lastUpgrade = now
+            bitmaps.resize(selected)
+            NativeCore.setImageBudget(selected.nativeMiB)
+        }
+    }
+
+    @Synchronized fun imageResult(error: ApiFailure?) {
+        val now = SystemClock.elapsedRealtime()
+        if (error?.rateLimited == true) {
+            networkLimit = 1
+            reducedUntil = now + 30_000
+        } else if (error?.kind == "timeout") {
+            if (++timeouts >= 2) {
+                networkLimit = minOf(networkLimit, 2)
+                reducedUntil = now + 15_000
+            }
+        } else if (error == null) {
+            timeouts = 0
+            if (now >= reducedUntil && networkLimit < 6) {
+                networkLimit++
+                reducedUntil = now + 3000
             }
         }
-        @Synchronized fun remove(key: Any) { bytes -= values.remove(key)?.allocationByteCount ?: 0 }
-        @Synchronized fun keep(owner: Any, keys: Set<Any>, near: List<Any>) {
-            if (near.isEmpty()) nearest.remove(owner) else nearest[owner] = near
-            if (keys.isEmpty()) preferred.remove(owner) else preferred[owner] = keys
-        }
-        @Synchronized fun evictAll() { values.clear(); bytes = 0 }
     }
-    private val bitmaps = BitmapStore((if (BuildConfig.DEBUG) 256 else 32) * 1024 * 1024)
+
     val coverSnapshots = LruCache<Any, CoverSnapshot>(1)
 
     val publicCache = PublicCache(directory.resolveSibling("catalog-v1"))
@@ -163,12 +178,6 @@ internal class ReaderCache(private val directory: File) {
         val key = CoverKey(account, id, size)
         bitmaps.get(key) ?: decode(path)?.also { bitmaps.put(key, it) }
     }
-
-    fun cachedPage(key: Any): Bitmap? = bitmaps.get(key)
-    fun hasRoomForPage(size: Long) = bitmaps.hasRoom(size)
-    fun putPage(key: Any, bitmap: Bitmap) { bitmaps.put(key, bitmap) }
-    fun removePage(key: Any) { bitmaps.remove(key) }
-    fun keepPages(owner: Any, keys: Set<Any>, near: List<Any> = emptyList()) { bitmaps.keep(owner, keys, near) }
 
     private val protected = java.util.IdentityHashMap<Any, File>()
     fun protect(owner: Any, path: File) {
@@ -212,7 +221,7 @@ internal class ReaderCache(private val directory: File) {
 }
 
 internal class ReaderGateway(
-    private val cache: ReaderCache,
+    val cache: ReaderCache,
     private val api: String?,
     @Volatile private var images: String?,
     private val proxy: String? = null,
@@ -575,8 +584,13 @@ internal class ReaderGateway(
         onRelease = { cache.unprotect(guard) },
         locate = { index ->
             cache.read(session?.uid) { directory ->
-                fetch(chapter, index, directory, transient = true) { w, h ->
-                    main.post { sizes[index] = IntSize(w, h) }
+                try {
+                    fetch(chapter, index, directory, transient = true) { w, h ->
+                        main.post { sizes[index] = IntSize(w, h) }
+                    }.also { if (!it.fromDisk) cache.imageResult(null) }
+                } catch (failure: ApiFailure) {
+                    cache.imageResult(failure)
+                    throw failure
                 }
             }
         },
@@ -840,7 +854,8 @@ internal class ReaderGateway(
                         if (remaining <= 0) throw ApiFailure("timeout", null)
                         call.put("budget_ms", minOf(6000L, remaining))
                     }
-                    readPublicAlbum(snapshot != null, {
+                    readPublicAlbum(snapshot != null, { refusal ->
+                        logRejection(refusal)
                         // Only an independent session check can mark a login expired.
                         val refused = requireNotNull(snapshot)
                         updateBudget()
@@ -928,7 +943,7 @@ internal class ReaderGateway(
     }
 
     private fun logRejection(error: ApiFailure) {
-        if (BuildConfig.DEBUG) android.util.Log.d("JasmineSession", "origin=$apiOrigin kind=${error.kind} code=${error.code}")
+        Log.w("JasmineSession", "event=rejected kind=${error.kind} code=${error.code}")
     }
 
     private fun verifySession(request: JSONObject, refused: SessionVault.Request, timing: ((JSONObject?) -> Unit)?) {
@@ -962,6 +977,8 @@ internal class ReaderGateway(
                 }
                 owner.checkedRevision = latest.revision
                 owner.checkedThrough = SessionVault.report(latest, status)
+                Log.i("JasmineSession", "event=verify status=$status kind=${failure?.kind ?: "ok"} " +
+                    "code=${failure?.code ?: 0} ${loginExpirySummary(owner.payload)}")
                 owner.checkedFailure = failure
                 if (failure != null) throw failure
                 return

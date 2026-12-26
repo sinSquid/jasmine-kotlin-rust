@@ -33,7 +33,7 @@ impl SessionJar {
                 .map(|v| serde_json::from_value::<Cookie<'static>>(v.clone())),
             false,
         )
-        .map_err(|_| super::ReaderError::Authentication)?;
+        .map_err(|_| super::ReaderError::Response)?;
         Ok(Self {
             store: Mutex::new(store),
             origin,
@@ -175,12 +175,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_local_cookie_is_not_a_login_rejection() {
+        let mut archive = Archive::new();
+        archive.insert("broken".into(), Value::Null);
+        assert!(matches!(SessionJar::new(None, Some(&archive)), Err(super::super::ReaderError::Response)));
+    }
+
+    #[test]
     fn restored_cookies_keep_expiration_paths_and_origin() {
         let origin = Url::parse("https://api.example.test/").unwrap();
         let jar = SessionJar::new(None, None).unwrap();
         jar.add_cookie_str("AVS=test; Secure; Path=/; Max-Age=3600", &origin);
         jar.add_cookie_str("other=test; Path=/folder", &origin);
         let archive = jar.archive(&origin);
+        let avs = archive.iter().find(|(key, _)| key.ends_with("\n/\nAVS")).unwrap().1;
+        assert!(avs["expires"]["AtUtc"].as_str().is_some_and(|value| value.ends_with('Z')));
         let restored = SessionJar::new(Some(origin.clone()), Some(&archive)).unwrap();
         assert_eq!(restored.cookies(&origin).unwrap(), "AVS=test");
         assert!(

@@ -16,17 +16,89 @@ import org.junit.Test
 
 class AuditRegressionTest {
     @Test
+    fun readingOptionsKeepPreviousValuesAndRoundTripNegativeMargins() {
+        val defaults = DisplaySettings.decode(null)
+        assertEquals(8, defaults.preloadCount)
+        assertEquals(4, defaults.preloadConcurrency)
+        assertTrue(defaults.disablePinch && defaults.doubleTap)
+        assertEquals(4, DisplaySettings.decode("""{"preloadCount":4}""").preloadCount)
+        val crop = defaults.copy(marginPercent = -3, marginDp = -6, preloadConcurrency = 6, doubleTap = false)
+        assertEquals(crop, DisplaySettings.decode(crop.encode()))
+        assertEquals(crop, DisplaySettings.decode(crop.copy(marginPercent = -5, marginDp = -20).encode()))
+        assertEquals(60, crop.copy(fixedMargin = true, marginDp = 20).horizontalMargin(400, 3f))
+        assertEquals(-12, crop.horizontalMargin(400, 3f))
+        assertEquals(-18, crop.copy(fixedMargin = true).horizontalMargin(400, 3f))
+        assertEquals(20, crop.copy(marginPercent = 5).horizontalMargin(400, 3f))
+        assertFalse(DisplaySettings.decode(crop.copy(disablePinch = false).encode()).disablePinch)
+        assertEquals(0, DisplaySettings.decode(crop.copy(preloadCount = 0).encode()).preloadCount)
+    }
+
+    @Test
+    fun rememberedCredentialsRequireMatchingAccountAndRoute() {
+        val account = AccountSession.decode("""{"uid":7,"username":"sample","cookies":"fixture"}""")!!
+        assertFalse(ApiFailure("authentication", null).confirmsExpiry(account))
+        assertFalse(ApiFailure("http", 403).confirmsExpiry(account))
+        assertFalse(ApiFailure("http", 429).confirmsExpiry(account))
+        assertTrue(ApiFailure("http", 401).confirmsExpiry(account))
+        assertTrue(ApiFailure("service", 401).confirmsExpiry(account))
+        val saved = RememberedLogin(7, "https://example.test", "sample", "fixture")
+        val restored = RememberedLogin.decode(saved.encode())!!
+        assertTrue(restored.matches("https://example.test/", account))
+        assertFalse(restored.matches("https://other.test", account))
+        assertFalse(RememberedLogin(8, saved.origin, "other", "fixture").matches(saved.origin, account))
+        assertTrue(RememberedLogin.decode(JSONObject(saved.encode()).put("password", "").toString()) == null)
+    }
+
+    @Test
+    fun readerPressureAndReservationAreBounded() = runBlocking {
+        fun tier(low: Boolean, count: Int) = ReaderBudget.select(low, 256L * MiB, 180L * MiB,
+            4000L * MiB, 15000L * MiB, count)
+        assertEquals(ReaderBudget.Tight, tier(true, 16))
+        assertEquals(ReaderBudget.High, tier(false, 8))
+        assertEquals(ReaderBudget.Flagship, tier(false, 12))
+        val store = ReaderBitmaps()
+        store.resize(ReaderBudget.Normal)
+        val first = PageKey(Any(), 0, 1024)
+        val next = first.copy(index = 1)
+        assertTrue(store.reserve(first, 28L * MiB, true, false))
+        assertFalse(store.reserve(next, 24L * MiB, true, false))
+        store.finish(first, null)
+        assertTrue(store.reserve(next, 24L * MiB, true, true))
+        assertFalse(store.reserve(first, 1L * MiB, true, false))
+        store.finish(next, null)
+        store.resize(ReaderBudget.Tight)
+        assertFalse(store.reserve(first, 1L * MiB, true, false))
+    }
+
+    @Test
+    fun loginDiagnosticsOnlyExposeExpirationMetadata() {
+        val record = JSONObject().put("raw_cookie", "AVS=private")
+        val jar = JSONObject().put("site\n/\nAVS", record)
+            .put("site\n/favorite\nAVS", JSONObject().put("expires", "SessionEnd"))
+        val session = JSONObject().put("cookie_jar", jar).put("username", "private")
+        record.put("expires", JSONObject().put("AtUtc", "2026-01-01T00:00:00Z"))
+        assertEquals("expiry=2026-01-01T00:00:00Z remaining_s=60", loginExpirySummary(session, 1767225540000L))
+        assertEquals("expiry=2026-01-01T00:00:00Z remaining_s=0", loginExpirySummary(session, 1767225601000L))
+        record.put("expires", "SessionEnd")
+        assertEquals("expiry=session", loginExpirySummary(session))
+        jar.remove("site\n/\nAVS")
+        assertEquals("expiry=missing", loginExpirySummary(session))
+        assertEquals("expiry=legacy_unknown", loginExpirySummary(JSONObject()))
+    }
+
+    @Test
     fun backgroundChaptersLeaveRoomForAnInteractiveRequest() = runBlocking {
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
-        val first = launch {
+        val count = java.util.concurrent.atomic.AtomicInteger()
+        val first = List(2) { launch {
             ReadQueue.backgroundChapter {
                 kotlinx.coroutines.withContext(ReadQueue.dispatcher(0)) {
-                    started.complete(Unit)
+                    if (count.incrementAndGet() == 2) started.complete(Unit)
                     runBlocking { release.await() }
                 }
             }
-        }
+        } }
         try {
             withTimeout(2000) { started.await() }
             val second = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -37,7 +109,7 @@ class AuditRegressionTest {
             }
         } finally {
             release.complete(Unit)
-            first.join()
+            first.forEach { it.join() }
         }
     }
 
@@ -64,8 +136,12 @@ class AuditRegressionTest {
     fun adjacentChaptersPassQueuedDownloadsAndSkipCancelledWaiters() = runBlocking {
         val order = mutableListOf<ReadQueue.Priority>()
         val release = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
         val active = launch(start = CoroutineStart.UNDISPATCHED) {
             ReadQueue.backgroundChapter { release.await() }
+        }
+        val other = launch(start = CoroutineStart.UNDISPATCHED) {
+            ReadQueue.backgroundChapter { second.await() }
         }
         fun enqueue(priority: ReadQueue.Priority) = launch(start = CoroutineStart.UNDISPATCHED) {
             ReadQueue.backgroundChapter(priority) { order.add(priority) }
@@ -76,6 +152,8 @@ class AuditRegressionTest {
         withTimeout(2000) {
             active.join()
             queued.forEach { it.join() }
+            second.complete(Unit)
+            other.join()
         }
         assertEquals(ReadQueue.Priority.entries.toList(), order)
     }

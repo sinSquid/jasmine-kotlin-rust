@@ -546,7 +546,7 @@ internal fun AlbumScreen(
                 items(chapters,key={it.id}) { chapter ->
                     Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 1.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            ChapterCheckbox(chapter.id in selectedIdSet, enabled, "选择 ${chapter.title}") { checked ->
+                            JasmineCheckbox(chapter.id in selectedIdSet, enabled, "选择 ${chapter.title}") { checked ->
                                 selectedIds = if (checked) selectedIds + chapter.id
                                     else selectedIds.filterNot { it == chapter.id }.toLongArray()
                             }
@@ -646,7 +646,7 @@ private fun AlbumActionIcon(
 }
 
 @Composable
-private fun ChapterCheckbox(checked: Boolean, enabled: Boolean, description: String, onChecked: (Boolean) -> Unit) {
+internal fun JasmineCheckbox(checked: Boolean, enabled: Boolean, description: String, onChecked: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()

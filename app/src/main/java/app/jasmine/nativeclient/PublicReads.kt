@@ -63,26 +63,31 @@ internal object ReadQueue {
         val turn = CompletableDeferred<Unit>()
     }
     private val waiting = mutableListOf<Ticket>()
-    private var occupied = false
+    private var occupied = 0
+    private object Background : CoroutineContext.Element, CoroutineContext.Key<Background> {
+        override val key: CoroutineContext.Key<*> get() = this
+    }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val chapterIo = Dispatchers.IO.limitedParallelism(2)
 
     suspend fun <T> backgroundChapter(priority: Priority = Priority.Download, action: suspend () -> T): T {
         val ticket = Ticket(priority)
         val queued = synchronized(waiting) {
-            if (occupied) waiting.add(ticket) else {
-                occupied = true
+            if (occupied >= 2) waiting.add(ticket) else {
+                occupied++
                 false
             }
         }
         try {
             if (queued) ticket.turn.await()
             currentCoroutineContext().ensureActive()
-            return action()
+            return withContext(Background) { action() }
         } finally {
             val next = synchronized(waiting) {
                 // A cancelled waiter does not own the slot. Once selected, it must pass it on.
                 if (waiting.remove(ticket)) null else {
                     val selected = waiting.minByOrNull { it.priority }
-                    if (selected == null) occupied = false else waiting.remove(selected)
+                    if (selected == null) occupied-- else waiting.remove(selected)
                     selected
                 }
             }
@@ -98,7 +103,10 @@ internal object ReadQueue {
     }
     private val pool = ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS, PriorityBlockingQueue())
     fun dispatcher(rank: Int) = object : CoroutineDispatcher() {
-        override fun dispatch(context: CoroutineContext, block: Runnable) = pool.execute(Task(rank, block))
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (context[Background] != null) chapterIo.dispatch(context, block)
+            else pool.execute(Task(rank, block))
+        }
     }
 }
 

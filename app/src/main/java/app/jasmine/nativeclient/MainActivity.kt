@@ -160,12 +160,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 
 class MainActivity : ComponentActivity() {
+    private lateinit var readerCache: ReaderCache
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::readerCache.isInitialized && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            readerCache.setBudget(ReaderBudget.Tight)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val retained = androidx.lifecycle.ViewModelProvider(this)[NavigationRetention::class.java]
         val preferences = PrivatePreferences(this)
-        val readerCache = ReaderCache(cacheDir.resolve("reader"))
+        readerCache = ReaderCache(cacheDir.resolve("reader"))
         val maintenance = CacheMaintenance(readerCache, preferences)
         val progress = ReadingProgress(this)
         val offlineStore = OfflineStore(this)
@@ -196,6 +205,29 @@ class MainActivity : ComponentActivity() {
             var readerVisible by remember { mutableStateOf(false) }
             var splash by remember { mutableStateOf<Bitmap?>(null) }
             val accountScope = rememberCoroutineScope()
+            val latestPreloadCount by rememberUpdatedState(display.preloadCount)
+            LaunchedEffect(readerVisible) {
+                val memory = getSystemService(android.app.ActivityManager::class.java)
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    readerCache.foreground = true
+                    try {
+                        if (!readerVisible || memory == null) {
+                            readerCache.setBudget(ReaderBudget.Tight)
+                            kotlinx.coroutines.awaitCancellation()
+                        }
+                        var first = true
+                        while (true) {
+                            val target = withContext(Dispatchers.IO) { ReaderBudget.sample(memory, latestPreloadCount) }
+                            readerCache.setBudget(if (first && target == ReaderBudget.Flagship) ReaderBudget.High else target, first)
+                            first = false
+                            delay(3000)
+                        }
+                    } finally {
+                        readerCache.foreground = false
+                        readerCache.setBudget(ReaderBudget.Tight)
+                    }
+                }
+            }
             DisposableEffect(lifecycle) {
                 val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME && !readerVisible) accountScope.launch { maintenance.automatic() }
@@ -258,7 +290,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            suspend fun validateLogin(reader: ReaderGateway, checkedAccount: AccountSession) {
+            suspend fun validateLogin(reader: ReaderGateway, checkedAccount: AccountSession, coldRoute: String? = null) {
                 if (validationJob?.isActive == true) return
                 if (SystemClock.elapsedRealtime() < validationCooldown) {
                     if (account === checkedAccount) loginStatus = LoginStatus.Unverified
@@ -272,6 +304,22 @@ class MainActivity : ComponentActivity() {
                     val failure = LoginValidation.run { reader.validateSession() }
                     coroutineContext.ensureActive()
                     if (account !== checkedAccount) return
+                    if (coldRoute != null && failure != null && failure.confirmsExpiry(checkedAccount)) {
+                        val restored = try {
+                            SessionVault.recoverLogin(reader, coldRoute, checkedAccount)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (account !== checkedAccount) return
+                        if (restored != null) {
+                            account = restored
+                            loginStatus = LoginStatus.Authenticated
+                            validationCooldown = 0L
+                            return
+                        }
+                    }
                     loginStatus = when {
                         failure == null -> LoginStatus.Authenticated
                         failure.loginRejected -> LoginStatus.Expired
@@ -334,6 +382,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(settings?.origin(NetworkRoute.Api), restoreAttempt) {
                 val network = settings ?: return@LaunchedEffect
                 loginStatus = LoginStatus.Checking
+                val cold = SessionVault.claimColdStart()
                 val cachedAccount = try { SessionVault.load(preferences) } catch (_: SessionVault.ReadFailure) {
                     account = null
                     accountLoaded = true
@@ -349,7 +398,8 @@ class MainActivity : ComponentActivity() {
                     !matchesRoute -> LoginStatus.OtherRoute
                     else -> LoginStatus.Checking
                 }
-                if (matchesRoute) validateLogin(gateway(network, cachedAccount), cachedAccount)
+                if (matchesRoute) validateLogin(gateway(network, cachedAccount), cachedAccount,
+                    (fixtureApi ?: network.origin(NetworkRoute.Api)).takeIf { cold })
             }
             val dark = when (display.theme) {
                 AppTheme.Auto -> isSystemInDarkTheme()
@@ -454,9 +504,9 @@ class MainActivity : ComponentActivity() {
                             settings = it
                             showNetwork = false
                         }
-                        if (showAccount) AccountDialog(account, { showAccount = false }, login = { username, password ->
-                            val session = reader.login(username, password)
-                            SessionVault.replace(session)
+                        if (showAccount) AccountDialog(account, loginStatus, fixtureApi ?: saved.origin(NetworkRoute.Api),
+                            onClose = { showAccount = false }, login = { username, password, remember, expected ->
+                            val session = SessionVault.signIn(reader, username, password, remember, expected)
                             validationJob?.cancel()
                             validationCooldown = 0L
                             validationDetail = null
@@ -465,7 +515,7 @@ class MainActivity : ComponentActivity() {
                             loginStatus = LoginStatus.Authenticated
                             showAccount = false
                         }, logout = {
-                            SessionVault.replace(null)
+                            SessionVault.logout()
                             validationJob?.cancel()
                             validationCooldown = 0L
                             validationDetail = null
@@ -625,6 +675,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var browserFrame by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     var viewportWidth by remember { mutableIntStateOf(0) }
     val entryEdges = display.readerEdges(viewportWidth)
+    val entryCrop = (-display.horizontalMargin(viewportWidth, LocalDensity.current.density)).coerceAtLeast(0)
     var openingOffline by remember { mutableStateOf<DownloadKey?>(null) }
     var openingPosition by remember { mutableStateOf<ReadingPosition?>(null) }
     var historyRefresh by remember { mutableIntStateOf(0) }
@@ -985,7 +1036,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 outgoingOpacity.snapTo(1f)
                 entryLoadingOpacity.snapTo(1f)
                 val (source, page) = resolve()
-                val width = (viewportWidth - entryEdges.first - entryEdges.second).coerceAtLeast(1)
+                val width = (viewportWidth - entryEdges.first - entryEdges.second + 2 * entryCrop).coerceAtLeast(1)
                 val entry = try {
                     prepareEntry(source, page, width, openedAt)
                 } catch (error: EntryImageFailure) {
@@ -1462,7 +1513,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 if (siblingRead.failed) toast.show("离线目录读取失败", ToastTone.Failure, actionLabel = "重试") { siblingRead.retry() }
                             }
                             val chapters = remember(siblings) { siblings.map { ChapterLink(it.key.chapter, it.chapterTitle) } }
-                            ChapterPages(entry,
+                            ChapterPages(entry, gateway.cache,
                                 adjacent = { part, ahead ->
                                     val id = if (ahead) (part.data as ReadingSource.Offline).chapter.next?.id
                                         else siblings.firstOrNull { it.nextId == part.id }?.key?.chapter
@@ -1511,7 +1562,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     override fun sizeOf(key: Long, value: Chapter) = value.pageCount.coerceAtLeast(1)
                                 }
                             }
-                            ChapterPages(entry,
+                            ChapterPages(entry, gateway.cache,
                                 adjacent = { part, ahead ->
                                     val i = chapterIndex[part.id] ?: -1
                                     if (i < 0) null else work.chapters.getOrNull(i + if (ahead) 1 else -1)
@@ -1599,7 +1650,7 @@ private const val readerEntryLoadingFadeMillis = 120
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -> ChapterLink?, loadPart: suspend (ChapterLink, ReadQueue.Priority) -> ReaderPart,
+private fun ChapterPages(source: ReadingEntry, readerCache: ReaderCache, adjacent: (ReaderPart, Boolean) -> ChapterLink?, loadPart: suspend (ChapterLink, ReadQueue.Priority) -> ReaderPart,
     progress: ReadingProgress, accountId: Long?, albumId: Long,
     onBookmark: suspend (PageBookmark,Int)->Unit, openedAt: Long, startPage: Int,
     display: DisplaySettings, onBack: () -> Unit, onSettings: () -> Unit,
@@ -1685,7 +1736,15 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         source.snapshot = { ReaderSnapshot(window.current.data, visiblePage, currentAnchor()) }
     }
     val knownSizes = part.sizes
-    val preloadActive = interactive
+    val preloadActive = interactive && readerCache.foreground
+    val budget = readerCache.budget
+    val maxPreloads = minOf(display.preloadConcurrency,
+        if (part.data is ReadingSource.Online) readerCache.networkLimit else 6,
+        when (budget) {
+            ReaderBudget.Tight -> 1
+            ReaderBudget.Normal -> 3
+            else -> 6
+        })
     var hasDrawnPage by remember(source) { mutableStateOf(false) }
     var visibleKeys by remember(source, display.layout, display.direction) { mutableStateOf(emptyList<Any?>()) }
     val visibleRange = remember(sequence, visibleKeys) { sequence.range(visibleKeys) }
@@ -1745,7 +1804,10 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         val vertical = display.direction == ReaderDirection.Vertical
         val reverse = display.direction == ReaderDirection.RightToLeft
         val pagerMode = display.layout == ReaderLayout.Gallery
-        val sampleWidth = widthPx
+        val crop = (-display.horizontalMargin(constraints.maxWidth, density.density)).coerceAtLeast(0)
+        val sampleWidth = widthPx + crop * 2
+        // Center the wider page inside the clipped viewport. Fit still limits gallery height.
+        val pageInset = if (crop == 0) inset else inset.requiredWidth(with(density) { sampleWidth.toDp() })
         val extent = with(density) { (if (vertical) maxHeight else maxWidth).roundToPx().coerceAtLeast(1) }
         val preloadCount = display.preloadCount
         val before = if (display.continuous) adjacent(part, false) else null
@@ -1777,7 +1839,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         for (ahead in listOf(forward, !forward)) {
             val edge = if (ahead) nextEdge else previousEdge
             val target = (if (ahead) nextLink else previousLink) ?: continue
-            if (!interactive || !hasDrawnPage || showChapters || showBookmarks || visibleRange.isEmpty() ||
+            if (!preloadActive || !hasDrawnPage || showChapters || showBookmarks || visibleRange.isEmpty() ||
                 sequence.parts.any { it.id == target.id }) continue
             val remaining = if (ahead) sequence.count - 1 - visibleRange.last else visibleRange.first
             val budget = if (ahead) nextBudget else previousBudget
@@ -1813,7 +1875,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         var fastScroll by remember(source) { mutableStateOf(false) }
         val latestSequence by rememberUpdatedState(sequence)
         val latestRange by rememberUpdatedState(visibleRange)
-        LaunchedEffect(source, preloadCount, sampleWidth, showChapters, preloadActive, display.layout, display.direction) {
+        LaunchedEffect(source, preloadCount, maxPreloads, budget, sampleWidth, showChapters, preloadActive, display.layout, display.direction) {
             fastScroll = false
             if (!preloadActive || showChapters) return@LaunchedEffect
             val running = mutableMapOf<StripPage, Job>()
@@ -1824,6 +1886,8 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
             var lastChange = 0L
             var rapid by mutableStateOf(false)
             var settle: Job? = null
+            var allowDistant = budget >= ReaderBudget.High
+            var idleFill: Job? = null
             snapshotFlow {
                 if (hasDrawnPage) Triple(latestSequence, latestRange to forward, revision to fastScroll) else null
             }.collect { update ->
@@ -1840,6 +1904,16 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     fastScroll = old != null && (elapsed < 135 || skipped)
                     previous = first
                     lastChange = now
+                    // On smaller devices postpone speculative work while pages are changing.
+                    if (budget < ReaderBudget.High && preloadCount > 4) {
+                        allowDistant = false
+                        idleFill?.cancel()
+                        idleFill = launch {
+                            delay(950)
+                            allowDistant = true
+                            revision++
+                        }
+                    }
                     settle?.cancel()
                     if (fastScroll) settle = launch { delay(160); rapid = false; fastScroll = false }
                 }
@@ -1849,7 +1923,11 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     val index = if (ahead) edge.first.last + distance else edge.first.first - distance
                     if (index in 0 until sequence.count) targets[sequence.page(index)] = step
                 }
-                val main = if (rapid) minOf(2, preloadCount) else preloadCount
+                val main = when {
+                    rapid -> minOf(2, preloadCount)
+                    !allowDistant -> minOf(4, preloadCount)
+                    else -> preloadCount
+                }
                 val reverse = when {
                     rapid -> 0
                     fastScroll -> minOf(1, reverseCount)
@@ -1858,7 +1936,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                 if (main >= 1) add(edge.second, 1, PreloadStep.Next)
                 if (main >= 2) add(edge.second, 2, PreloadStep.Near)
                 val nearest = targets.keys.toList()
-                for (distance in 3..main) add(edge.second, distance, if (fastScroll && distance > 3) PreloadStep.File else PreloadStep.Spare)
+                for (distance in 3..main) add(edge.second, distance, if ((fastScroll || budget < ReaderBudget.High) && distance > 3) PreloadStep.File else PreloadStep.Spare)
                 for (distance in 1..reverse) add(!edge.second, distance, PreloadStep.Spare)
 
                 val visible = edge.first.map(sequence::page)
@@ -1872,7 +1950,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     if (page !in targets && page !in visible) task.cancel()
                 }
                 for ((page, step) in targets) {
-                    if (running.size >= 3) break
+                    if (running.size >= maxPreloads) break
                     val (owner, local) = page
                     if (page in running || attempted[page]?.let { it >= step } == true) continue
                     if (owner.cache.peek(local, sampleWidth) != null) continue
@@ -1880,7 +1958,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                         try {
                             val loc = owner.cache.warmFile(local)
                             owner.sizes[local] = IntSize(loc.width, loc.height)
-                            if (step != PreloadStep.File) owner.cache.warmImage(local, sampleWidth)
+                            if (step != PreloadStep.File && budget != ReaderBudget.Tight) owner.cache.warmImage(local, sampleWidth)
                             attempted[page] = step
                         } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { attempted[page] = step }
@@ -1892,21 +1970,40 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
             }
         }
         val viewport = IntSize(widthPx, constraints.maxHeight)
-        LaunchedEffect(viewport) {
-            zoom = zoom?.resized(viewport, pagerMode || !vertical)
+        LaunchedEffect(viewport, sampleWidth) {
+            zoom = zoom?.resized(viewport, pagerMode || !vertical, sampleWidth)
             val limit = widthPx * (stripZoom - 1f) / 2f
             panX = panX.coerceIn(-limit, limit)
         }
 
         fun zoomPage(owner: ReaderPart, page: ReaderPage, index: Int, origin: Offset, scale: Float,
-            anchor: Offset, pan: Offset, factor: Float) {
+            anchor: Offset, pan: Offset, factor: Float, pinch: Boolean) {
             if (viewport.width <= 0 || viewport.height <= 0) return
             val active = zoom?.takeIf { window.current === owner && it.index == index }
-                ?: ReaderZoom(page, index, viewport, scale, origin - imageOrigin)
+                ?: ReaderZoom(page, index, viewport, scale, origin - imageOrigin, pinch, sampleWidth)
             zoom = active.takeIf { it.apply(anchor - imageOrigin, pan, factor) }
             if (zoom != null) {
                 window.current = owner
                 visiblePage = index
+            }
+        }
+        LaunchedEffect(display.disablePinch) {
+            if (!display.disablePinch) return@LaunchedEffect
+            val active = zoom
+            if (active?.pinched == true) {
+                val initial = active.scale
+                Animatable(1f).animateTo(0f, tween(150)) {
+                    active.restoreScale(initial, value)
+                }
+                if (zoom === active) zoom = null
+            }
+            if (stripZoom > 1f) {
+                val start = stripZoom
+                val pan = panX
+                Animatable(1f).animateTo(0f, tween(150)) {
+                    stripZoom = 1f + (start - 1f) * value
+                    panX = pan * value
+                }
             }
         }
         val zoomable = display.layout == ReaderLayout.ZoomScroll
@@ -1915,7 +2012,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
             val limit = widthPx * (stripZoom - 1f) / 2f
             panX = (panX + pan.x).coerceIn(-limit, limit)
         }
-        val strip = if (zoomable) Modifier.transformable(transformation, canPan = { delta ->
+        val strip = if (zoomable && !display.disablePinch) Modifier.transformable(transformation, canPan = { delta ->
             stripZoom > 1f && kotlin.math.abs(delta.x) > kotlin.math.abs(delta.y)
         }) else Modifier
 
@@ -1954,11 +2051,11 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     owner.cache.cachedSize(index)?.let { owner.sizes[index] = it }
                 }
             }
-            PageCell(owner, index, sampleWidth, cache::page, modifier.then(inset),
+            PageCell(owner, index, sampleWidth, cache::page, modifier.then(pageInset),
                 fitWindow, stripZoom, panX, wasDisplayed = cache.wasDisplayed(index),
                 // The entry transition already fades the entire canvas over its source.
                 entryTransition = !interactive && owner === window.origin && index == initialPage && firstImage != null,
-                allowPinch = !zoomable, doubleTap = display.doubleTap, primaryFeedback = primary,
+                allowPinch = !zoomable && !display.disablePinch, doubleTap = display.doubleTap, primaryFeedback = primary,
                 fast = fastScroll, visible = visible, backdrop = display.backdrop.color,
                 preparedPage = firstImage.takeIf { owner === window.origin && index == initialPage } ?: cache.peek(index, sampleWidth),
                 knownSize = owner.size(index) ?: remember(owner, index) {
@@ -1973,8 +2070,8 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                 onSizeKnown = { owner.sizes[index] = it },
                 onTap = { toggleControls(it - imageOrigin, viewport) },
                 onShowControls = { showControls = !showControls },
-                onZoom = { page, origin, scale, anchor, pan, factor ->
-                    zoomPage(owner, page, index, origin, scale, anchor, pan, factor)
+                onZoom = { page, origin, scale, anchor, pan, factor, pinch ->
+                    zoomPage(owner, page, index, origin, scale, anchor, pan, factor, pinch)
                 },
                 onDraw = {
                     if (visible) cache.displayed(index)
@@ -2046,14 +2143,14 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     else HorizontalPager(pages, Modifier.fillMaxSize(), key = pageKey, reverseLayout = reverse, userScrollEnabled = zoom == null) { item(it) }
                 } else {
                     val initialOffset = if (display.direction == ReaderDirection.Vertical && firstImage != null)
-                        ((restoreAnchor?.fraction ?: 0f) * widthPx * firstImage.height / firstImage.width * stripZoom).toInt() else 0
+                        ((restoreAnchor?.fraction ?: 0f) * sampleWidth * firstImage.height / firstImage.width * stripZoom).toInt() else 0
                     val position = rememberLazyListState(initialFirstVisibleItemIndex = pageAtEntry, initialFirstVisibleItemScrollOffset = initialOffset)
-                    val previousWidth = remember { java.util.concurrent.atomic.AtomicInteger(widthPx) }
+                    val previousWidth = remember { java.util.concurrent.atomic.AtomicInteger(sampleWidth) }
                     androidx.compose.runtime.SideEffect {
-                        val old = previousWidth.getAndSet(widthPx)
-                        if (vertical && old != widthPx) {
+                        val old = previousWidth.getAndSet(sampleWidth)
+                        if (vertical && old != sampleWidth) {
                             position.requestScrollToItem(position.firstVisibleItemIndex,
-                                (position.firstVisibleItemScrollOffset.toLong() * widthPx / old).toInt())
+                                (position.firstVisibleItemScrollOffset.toLong() * sampleWidth / old).toInt())
                         }
                     }
                     val visiblePages by remember(position) {
@@ -2117,7 +2214,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     val itemKey: (Int) -> Any = { sequence.page(it).key }
                     if (vertical) {
                         val tail = sequence.parts.last()
-                        var lastPageHeight by remember(tail, widthPx) { mutableIntStateOf(0) }
+                        var lastPageHeight by remember(tail, sampleWidth) { mutableIntStateOf(0) }
                         val bottomPadding = with(density) {
                             if (tail !== part) 0.dp else (viewport.height - lastPageHeight).coerceAtLeast(0).toDp()
                         }
@@ -2157,7 +2254,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                 ZoomedReaderPage(active, Modifier.matchParentSize().background(display.backdrop.color).then(inset).semantics {
                     contentDescription = "第 ${active.index + 1} 页，已放大"
                     onClick("切换阅读工具栏") { showControls = !showControls; true }
-                }, doubleTap = display.doubleTap, onTap = { toggleControls(it, viewport) }, onReset = { zoom = null })
+                }, disablePinch = display.disablePinch, doubleTap = display.doubleTap, onTap = { toggleControls(it, viewport) }, onReset = { zoom = null })
             }
         }
         if (before != null && visiblePage == 0 && part === sequence.parts.first()) {
@@ -2338,7 +2435,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
         }
         if (showChapters) {
             ReaderChapterSheet(chapters, currentChapterId, maxHeight * 0.60f, onDismiss = { showChapters = false }) { target ->
-                onChapter(target, widthPx)
+                onChapter(target, sampleWidth)
             }
         }
     }
@@ -2560,7 +2657,7 @@ private fun PageCell(
     onSizeKnown: (IntSize) -> Unit,
     onTap: (Offset) -> Unit,
     onShowControls: () -> Unit,
-    onZoom: (ReaderPage, Offset, Float, Offset, Offset, Float) -> Unit,
+    onZoom: (ReaderPage, Offset, Float, Offset, Offset, Float, Boolean) -> Unit,
     onDraw: () -> Unit,
 ) {
     var attempt by remember(source, index) { mutableIntStateOf(0) }
@@ -2629,7 +2726,7 @@ private fun PageCell(
                 val latestScale by rememberUpdatedState(zoom)
                 val latestPan by rememberUpdatedState(panX)
 
-                fun changeZoom(anchor: Offset, pan: Offset, factor: Float) {
+                fun changeZoom(anchor: Offset, pan: Offset, factor: Float, pinch: Boolean) {
                     val layout = coordinates?.takeIf { it.isAttached } ?: return
                     val size = layout.size
                     if (size.width == 0 || size.height == 0) return
@@ -2640,16 +2737,16 @@ private fun PageCell(
                         (size.width - page.width * scale) / 2f + latestPan,
                         (size.height - page.height * scale) / 2f,
                     )
-                    latestZoom(page, origin, scale, position + anchor, pan, factor)
+                    latestZoom(page, origin, scale, position + anchor, pan, factor, pinch)
                 }
 
-                val pinch = if (allowPinch) Modifier.readerPinch(page, ::changeZoom) else Modifier
+                val pinch = if (allowPinch) Modifier.readerPinch(page) { a, p, f -> changeZoom(a, p, f, true) } else Modifier
                 BoxWithConstraints(
                     base.clipToBounds().onGloballyPositioned { coordinates = it }
                         .then(pinch).pointerInput(page, fitWindow, doubleTap) {
                             detectTapGestures(
                                 onTap = { anchor -> coordinates?.takeIf { it.isAttached }?.let { latestTap(it.positionInRoot() + anchor) } },
-                                onDoubleTap = if (doubleTap) ({ anchor -> changeZoom(anchor, Offset.Zero, 2f) }) else null,
+                                onDoubleTap = if (doubleTap) ({ anchor -> changeZoom(anchor, Offset.Zero, 2f, false) }) else null,
                             )
                         }.semantics { onClick("切换阅读工具栏") { onShowControls(); true } },
                     contentAlignment = Alignment.Center,

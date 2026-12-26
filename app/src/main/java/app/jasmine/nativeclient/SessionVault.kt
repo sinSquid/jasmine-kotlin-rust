@@ -1,10 +1,71 @@
 package app.jasmine.nativeclient
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+
+// Only emit the expiry metadata of the root login cookie. Never log serialized cookies.
+internal fun loginExpirySummary(payload: JSONObject, now: Long = System.currentTimeMillis()): String {
+    val expiry = loginExpiry(payload)
+    val date = expiry.date ?: return "expiry=${expiry.kind}"
+    val remaining = (date.time - now).coerceAtLeast(0L) / 1000
+    return "expiry=${utcFormat().format(date)} remaining_s=$remaining"
+}
+
+internal class LoginExpiry(val kind: String, val date: java.util.Date? = null)
+
+private fun utcFormat() = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+    timeZone = TimeZone.getTimeZone("UTC")
+    isLenient = false
+}
+
+internal fun loginExpiry(payload: JSONObject): LoginExpiry {
+    val jar = payload.optJSONObject("cookie_jar") ?: return LoginExpiry("legacy_unknown")
+    val keys = jar.keys().asSequence().filter { it.endsWith("\n/\nAVS") }.toList()
+    if (keys.isEmpty()) return LoginExpiry("missing")
+    if (keys.size > 1) return LoginExpiry("multiple")
+    val expires = jar.optJSONObject(keys.single())?.opt("expires")
+    if (expires == "SessionEnd") return LoginExpiry("session")
+    val utc = (expires as? JSONObject)?.optString("AtUtc") ?: return LoginExpiry("unknown")
+    val date = runCatching { utcFormat().parse(utc) }.getOrNull() ?: return LoginExpiry("unknown")
+    return LoginExpiry("dated", date)
+}
+
+internal fun ApiFailure.confirmsExpiry(account: AccountSession, now: Long = System.currentTimeMillis()): Boolean {
+    if (code == 401L && (kind == "http" || kind == "service")) return true
+    return kind == "authentication" && loginExpiry(account.payload).date?.time?.let { it <= now } == true
+}
+
+internal class RememberedLogin(val uid: Long, val origin: String, val username: String, val password: String) {
+    fun encode(): String = JSONObject().put("uid", uid).put("origin", origin)
+        .put("username", username).put("password", password).toString()
+
+    fun matches(route: String, account: AccountSession?): Boolean =
+        origin == route.trimEnd('/') && (account == null || account.uid == uid)
+
+    companion object {
+        const val key = "remembered_login"
+        const val allowed = "auto_login_allowed"
+
+        fun decode(raw: String?): RememberedLogin? = runCatching {
+            val data = JSONObject(raw ?: return null)
+            val uid = data.getLong("uid")
+            val origin = data.get("origin") as String
+            val username = data.get("username") as String
+            val password = data.get("password") as String
+            if (uid <= 0 || origin.isBlank() || username.isBlank() || password.isEmpty()) return null
+            RememberedLogin(uid, origin.trimEnd('/'), username, password)
+        }.getOrNull()
+    }
+}
 
 /** One stable identity per login, shared by the UI and download workers. */
 internal object SessionVault {
@@ -40,25 +101,70 @@ internal object SessionVault {
                         AccountSession.decode(raw) ?: throw ReadFailure()
                     }
                 } catch (error: Exception) {
-                    if (BuildConfig.DEBUG) android.util.Log.w("JasmineSession", "restore_failed=${error.javaClass.simpleName}")
+                    android.util.Log.w("JasmineSession", "event=restore_failed")
                     throw ReadFailure()
                 }
             }
+            if (restored != null) android.util.Log.i("JasmineSession", "event=restore ${loginExpirySummary(restored.payload)}")
             synchronized(this) { active = restored }
             initialized = true
         }
         synchronized(this) { active }
     }
 
-    suspend fun replace(value: AccountSession?) = initialization.withLock {
-        withContext(Dispatchers.IO) {
+    private val loginLock = Mutex()
+    private val coldStart = java.util.concurrent.atomic.AtomicBoolean(true)
+
+    fun claimColdStart() = coldStart.compareAndSet(true, false)
+
+    suspend fun remembered(route: String, account: AccountSession?): RememberedLogin? =
+        RememberedLogin.decode(prefs.load(RememberedLogin.key))?.takeIf { it.matches(route, account) }
+
+    suspend fun forget() = loginLock.withLock {
+        prefs.saveAll(RememberedLogin.key to null, RememberedLogin.allowed to null)
+    }
+
+    suspend fun logout() = loginLock.withLock { replace(null, null) }
+
+    suspend fun signIn(gateway: ReaderGateway, username: String, password: String, remember: Boolean,
+        expected: AccountSession? = null): AccountSession = loginLock.withLock {
+        val session = gateway.login(username, password)
+        if (expected != null) check(isCurrentOwner(expected) && session.uid == expected.uid)
+        val saved = if (remember) RememberedLogin(session.uid, session.payload.getString("origin").trimEnd('/'),
+            username.trim(), password) else null
+        currentCoroutineContext().ensureActive()
+        replace(session, saved)
+        session
+    }
+
+    suspend fun recoverLogin(gateway: ReaderGateway, route: String, owner: AccountSession): AccountSession? =
+        loginLock.withLock {
+            if (!isExpired(owner) || prefs.load(RememberedLogin.allowed) != "true") return@withLock null
+            val saved = remembered(route, owner) ?: return@withLock null
+            // Persist the pause before sending so a process restart cannot loop on bad credentials.
+            prefs.save(RememberedLogin.allowed, null)
+            if (!isExpired(owner)) {
+                if (isCurrentOwner(owner)) prefs.save(RememberedLogin.allowed, "true")
+                return@withLock null
+            }
+            val next = gateway.login(saved.username, saved.password)
+            check(next.uid == owner.uid && saved.matches(next.payload.getString("origin"), next))
+            currentCoroutineContext().ensureActive()
+            if (!isCurrentOwner(owner)) return@withLock null
+            replace(next, saved)
+            next
+        }
+
+    private suspend fun replace(value: AccountSession?, remembered: RememberedLogin?) = initialization.withLock {
+        withContext(NonCancellable + Dispatchers.IO) {
             synchronized(this@SessionVault) {
-                prefs.replaceAccount(value?.encode())
+                prefs.replaceAccount(value?.encode(), remembered)
                 verification.value = null
                 active = value
                 initialized = true
                 revision++
                 writers.clear()
+                if (value != null) android.util.Log.i("JasmineSession", "event=login ${loginExpirySummary(value.payload)}")
             }
         }
     }
@@ -93,7 +199,9 @@ internal object SessionVault {
             prefs.writeEntries(AccountSession.key to updated.toString())
             request.owner.payload = updated
             revision++
-            if (BuildConfig.DEBUG) android.util.Log.d("JasmineSession", "origin=${updated.optString("origin")} cookies_changed=true")
+            if (accepted.any { it.endsWith("\n/\nAVS") }) {
+                android.util.Log.i("JasmineSession", "event=login_cookie_updated ${loginExpirySummary(updated)}")
+            }
         }
         accepted.forEach { writers[it] = request.order }
     }
