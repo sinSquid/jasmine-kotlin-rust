@@ -164,6 +164,26 @@ internal class ChapterPageCache(
     suspend fun entryPage(index: Int, width: Int, warmup: CoroutineScope?) =
         withContext(readerIo) { image(index, width, entryScope = warmup) }
 
+    suspend fun refreshedPage(
+        index: Int, width: Int, download: () -> PageLocation, promote: (java.io.File) -> java.io.File,
+    ): ReaderPage = withContext(readerIo) {
+        val staged = files.withPermit { download() }
+        currentCoroutineContext().ensureActive()
+        val decoded = decodes.withPermit { decode(staged, width) }
+        currentCoroutineContext().ensureActive()
+        val page = decoded.copy(file = promote(staged.file))
+        locations[index] = PageLocation(page.file, page.width, page.height)
+        val key = ImageKey(chapterKey, index, width)
+        synchronized(keys) {
+            val bytes = page.bitmap.allocationByteCount
+            if (!released && bytes <= keys.maxSize()) {
+                cache.putPage(key, page.bitmap)
+                keys.put(key, bytes)
+            }
+        }
+        page
+    }
+
     private fun prepareNextFile(scope: CoroutineScope, index: Int) {
         // The first transfer has finished. Overlap the next file with first-frame decoding.
         entryWarmup = scope.launch {

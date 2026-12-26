@@ -108,16 +108,30 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         val successors = album.chapters.zipWithNext().associate { (current, next) -> current.id to next }
         val db = writableDatabase
         val keys = db.transaction {
-            chapters.map { chapter ->
+            val selected = chapters.map { chapter ->
                 val key = DownloadKey(account, album.id, chapter.id)
                 db.execSQL("""INSERT OR IGNORE INTO downloads
                     (account,album,chapter,album_title,chapter_title,created,api_origin) VALUES(?,?,?,?,?,?,?)""",
                     arrayOf<Any>(account, album.id, chapter.id, album.title, chapter.title, System.currentTimeMillis(), origin))
-                val next = successors[chapter.id]
-                db.execSQL("UPDATE downloads SET next_id=?, next_title=? WHERE $match",
-                    arrayOf<Any?>(next?.id, next?.title, account, album.id, chapter.id))
                 key
             }
+            // A new installment can change a previously downloaded chapter's successor.
+            val stored = db.rawQuery("SELECT chapter,next_id,next_title FROM downloads WHERE account=? AND album=?",
+                arrayOf(account.toString(), album.id.toString())).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val next = successors[id]
+                        if (cursor.getLong(1) != (next?.id ?: 0L) || cursor.getString(2) != next?.title) add(id)
+                    }
+                }
+            }
+            for (id in stored) {
+                val next = successors[id]
+                db.execSQL("UPDATE downloads SET next_id=?, next_title=? WHERE $match",
+                    arrayOf<Any?>(next?.id, next?.title, account, album.id, id))
+            }
+            selected
         }
         changed()
         return keys
@@ -140,6 +154,22 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
                 add(DownloadEntry(DownloadKey(account, cursor.getLong(0), cursor.getLong(1)), cursor.getString(2),
                     cursor.getString(3).ifBlank { "章节 ID ${cursor.getLong(1)}" }, cursor.getInt(4), cursor.getString(5), cursor.getInt(6), cursor.getLong(7),
                     cursor.getLong(8).takeIf { it > 0 }))
+            }
+        }
+    }
+
+    fun readyChapters(account: Long, album: Long): List<DownloadEntry> = readableDatabase.rawQuery(
+        """SELECT chapter,album_title,chapter_title,total,created,next_id FROM downloads
+            WHERE account=? AND album=? AND state='ready' ORDER BY chapter""",
+        arrayOf(account.toString(), album.toString()),
+    ).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val total = cursor.getInt(3)
+                add(DownloadEntry(DownloadKey(account, album, id), cursor.getString(1),
+                    cursor.getString(2).ifBlank { "章节 ID $id" }, total, "ready", total,
+                    cursor.getLong(4), cursor.getLong(5).takeIf { it > 0 }))
             }
         }
     }
@@ -221,7 +251,7 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
     private fun damageLocked(key: DownloadKey, index: Int) {
         val db = writableDatabase
         db.transaction {
-            if (updateState(db, key, "damaged", setOf("ready"))) invalidatePage(key, index)
+            if (updateState(db, key, "damaged", setOf("ready", "damaged"))) invalidatePage(key, index)
         }
         changed()
     }
@@ -296,19 +326,34 @@ internal class OfflineStore(context: Context) : SQLiteOpenHelper(context.applica
         OfflineChapter(entry.chapterTitle, files, next)
     }
 
-    // Check the remaining images after the entry bitmap is ready. A replacement
-    // download may have taken over since open(), so recheck under the chapter lock.
     suspend fun validateRemaining(entry: DownloadEntry, chapter: OfflineChapter, start: Int) {
-        val key = entry.key
         for ((index, location) in chapter.files.withIndex()) {
             coroutineContext.ensureActive()
-            if (index == start || location.isUsable()) continue
-            withChapterLock(key) {
-                if (currentState(key) == "ready" && pages(key)[index] == location && !location.isUsable()) {
-                    damageLocked(key, index)
-                }
+            if (index != start && !validatePage(entry.key, index, location)) return
+        }
+    }
+
+    // A broken starting page prevents the reader's normal validation effect from running.
+    suspend fun validateDamaged(key: DownloadKey) {
+        if (currentState(key) != "damaged") return
+        for ((index, location) in pages(key)) {
+            coroutineContext.ensureActive()
+            if (!validatePage(key, index, location)) return
+        }
+    }
+
+    private suspend fun validatePage(key: DownloadKey, index: Int, location: PageLocation): Boolean {
+        if (location.isUsable()) return true
+        // A repair may have taken over since the initial read. Check the row and file again.
+        return withChapterLock(key) {
+            if (currentState(key) !in setOf("ready", "damaged")) return@withChapterLock false
+            val matches = readableDatabase.query("download_pages", arrayOf("path", "width", "height"),
+                "$match AND page=?", key.arguments() + index.toString(), null, null, null).use {
+                it.moveToFirst() && it.getString(0) == location.file.absolutePath &&
+                    it.getInt(1) == location.width && it.getInt(2) == location.height
             }
-            return
+            if (matches && !location.isUsable()) damageLocked(key, index)
+            true
         }
     }
 

@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val retained = androidx.lifecycle.ViewModelProvider(this)[NavigationRetention::class.java]
         val preferences = PrivatePreferences(this)
         val readerCache = ReaderCache(cacheDir.resolve("reader"))
         val maintenance = CacheMaintenance(readerCache, preferences)
@@ -183,6 +184,7 @@ class MainActivity : ComponentActivity() {
             var settings by remember { mutableStateOf<NetworkSettings?>(null) }
             var account by remember { mutableStateOf<AccountSession?>(null) }
             var loginStatus by remember { mutableStateOf(LoginStatus.Checking) }
+            var accountLoaded by remember { mutableStateOf(false) }
             var restoreAttempt by remember { mutableIntStateOf(0) }
             var showNetwork by remember { mutableStateOf(false) }
             var showAccount by remember { mutableStateOf(false) }
@@ -334,12 +336,14 @@ class MainActivity : ComponentActivity() {
                 loginStatus = LoginStatus.Checking
                 val cachedAccount = try { SessionVault.load(preferences) } catch (_: SessionVault.ReadFailure) {
                     account = null
+                    accountLoaded = true
                     loginStatus = LoginStatus.ReadFailed
                     return@LaunchedEffect
                 }
                 val matchesRoute = cachedAccount?.payload?.optString("origin")?.trimEnd('/') ==
                     (fixtureApi ?: network.origin(NetworkRoute.Api)).trimEnd('/')
                 account = cachedAccount.takeIf { matchesRoute }
+                accountLoaded = true
                 loginStatus = when {
                     cachedAccount == null -> LoginStatus.SignedOut
                     !matchesRoute -> LoginStatus.OtherRoute
@@ -369,7 +373,7 @@ class MainActivity : ComponentActivity() {
             JasmineTheme(dark) {
                 Scaffold { insets ->
                     val saved = settings
-                    if (saved == null) {
+                    if (saved == null || !accountLoaded) {
                         Box(Modifier.fillMaxSize().padding(insets), contentAlignment = Alignment.Center) {
                             val bitmap = splash
                             if (bitmap == null) JasmineLoadingDots("正在启动", width = 44.dp)
@@ -386,8 +390,17 @@ class MainActivity : ComponentActivity() {
                             catch (_: Exception) { Log.w("JasmineDownload", "Recovery failed") }
                         }
                         key(currentAccount, manualRouteRevision) {
+                            val restored = remember {
+                                retained.saved?.takeIf {
+                                    it.account == currentAccount?.uid && it.api == saved.origin(NetworkRoute.Api)
+                                }
+                            }
+                            SideEffect { retained.saved = null }
                             DisposableEffect(reader) { onDispose { reader.releaseCovers() } }
                             ReaderScreen(reader, progress, offlineStore, downloads, display, saved,
+                                restored = restored, retain = { snapshot ->
+                                    if (isChangingConfigurations) retained.saved = snapshot
+                                },
                                 downloadLimit = downloadLimit, onDownloadLimitChanged = { downloadLimit = it },
                                 onReadingChanged = { readerVisible = it },
                                 account = currentAccount, loginStatus = loginStatus,
@@ -481,7 +494,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class ReaderTransition { Entering, Reading, Exiting }
 
-private sealed interface ReadingSource {
+internal sealed interface ReadingSource {
     val pageCount: Int
 
     data class Online(val album: Album, val chapterId: Long, val chapter: Chapter) : ReadingSource {
@@ -493,7 +506,20 @@ private sealed interface ReadingSource {
     }
 }
 
-private data class ReaderAnchor(val fraction: Float = 0f, val stripScale: Float = 1f, val pan: Float = 0f, val zoom: ReaderZoom? = null)
+internal data class ReaderAnchor(
+    val fraction: Float, val stripScale: Float, val pan: Float, val zoom: ZoomSnapshot?, val controls: Boolean,
+)
+internal data class ReaderSnapshot(val source: ReadingSource, val page: Int, val anchor: ReaderAnchor)
+internal data class NavigationSnapshot(
+    val account: Long?, val api: String, val tab: MainTab, val favorites: Boolean,
+    val album: Album?, val stack: List<Album>, val reader: ReaderSnapshot?,
+)
+
+// Configuration changes retain metadata only. No Activity, bitmap, or page cache is retained.
+internal class NavigationRetention : androidx.lifecycle.ViewModel() {
+    var saved: NavigationSnapshot? = null
+}
+
 private class ReaderPart(val data: ReadingSource, val cache: ChapterPageCache) {
     val id = when (data) {
         is ReadingSource.Online -> data.chapterId
@@ -571,6 +597,7 @@ private class PageSequence(val parts: List<ReaderPart>) {
 private class ReadingEntry(val source: ReadingSource, val page: Int, val openedAt: Long, val pages: ChapterPageCache, image: ReaderPage) {
     var firstImage by mutableStateOf<ReaderPage?>(image)
     var anchor: ReaderAnchor? = null
+    var snapshot: (() -> ReaderSnapshot)? = null
     val firstFrame = CompletableDeferred<Unit>()
 }
 
@@ -578,6 +605,7 @@ private class ReadingEntry(val source: ReadingSource, val page: Int, val openedA
 @Composable
 private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offlineStore: OfflineStore, downloads: OfflineDownloads,
     display: DisplaySettings, network: NetworkSettings,
+    restored: NavigationSnapshot?, retain: (NavigationSnapshot) -> Unit,
     downloadLimit: Int, onDownloadLimitChanged: (Int) -> Unit,
     onReadingChanged: (Boolean) -> Unit, account: AccountSession?, loginStatus: LoginStatus,
     preferences: PrivatePreferences, maintenance: CacheMaintenance,
@@ -585,8 +613,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     onAccount: () -> Unit, onSessionValidated: () -> Unit,
     onLocalRelogin: () -> Unit, onReauthenticateFavorites: () -> Unit, reopenFavorites: Boolean,
     onFavoritesReopened: () -> Unit, settingsOpen: Boolean, onDisplaySettings: () -> Unit) {
-    var album by remember { mutableStateOf<Album?>(null) }
-    val detailStack = remember { mutableListOf<Album>() }
+    var album by remember { mutableStateOf(restored?.album) }
+    val detailStack = remember { restored?.stack.orEmpty().toMutableList() }
     val authorLists = remember(gateway) { mutableMapOf<Long, AuthorLists>() }
     var readerEntry by remember { mutableStateOf<ReadingEntry?>(null) }
     LaunchedEffect(readerEntry == null) { if (readerEntry == null) maintenance.automatic() }
@@ -609,12 +637,12 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     var job by remember { mutableStateOf<Job?>(null) }
     var busy by remember { mutableStateOf(false) }
     var showBusy by remember { mutableStateOf(false) }
-    var tab by remember { mutableStateOf(if (reopenFavorites) MainTab.Library else MainTab.Discover) }
+    var tab by remember { mutableStateOf(restored?.tab ?: if (reopenFavorites) MainTab.Library else MainTab.Discover) }
     val checkIn = rememberDailyCheckIn(gateway, account.takeIf { loginStatus == LoginStatus.Authenticated },
         preferences, lifecycle, tab == MainTab.Settings)
     var showShelfSearch by rememberSaveable(account?.uid) { mutableStateOf(false) }
     var showDownloadQueue by remember(account?.uid, tab, album?.id) { mutableStateOf(false) }
-    var showFavorites by remember { mutableStateOf(reopenFavorites) }
+    var showFavorites by remember { mutableStateOf(restored?.favorites ?: reopenFavorites) }
     var manageFolders by remember { mutableStateOf(false) }
     var openingAlbum by remember { mutableStateOf<Long?>(null) }
     var weeklyOpening by remember { mutableStateOf(false) }
@@ -690,7 +718,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             }
         }
     }
-    LaunchedEffect(album?.id, transition == null, account?.uid, positionRetry) {
+    LaunchedEffect(album?.id, transition == null, account?.uid, positionRetry, historyRefresh) {
         val currentAlbum = album
         if (currentAlbum != null && transition == null) {
             try { albumPosition = progress.forAlbum(account?.uid, currentAlbum.id) }
@@ -699,7 +727,14 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             }
         }
     }
-    DisposableEffect(Unit) { onDispose { onReadingChanged(false) } }
+    DisposableEffect(network.api) {
+        onDispose {
+            val snapshot = readerEntry?.takeIf { transition == ReaderTransition.Reading }?.snapshot?.invoke()
+            retain(NavigationSnapshot(account?.uid, network.origin(NetworkRoute.Api), tab, showFavorites,
+                album, detailStack.toList(), snapshot))
+            onReadingChanged(false)
+        }
+    }
     LaunchedEffect(busy) {
         showBusy = false
         if (busy) {
@@ -863,14 +898,18 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         try {
             val pages = withContext(Dispatchers.IO) {
                 when (source) {
-                    is ReadingSource.Online -> gateway.onlinePages(source.chapter, index.takeIf { refresh })
+                    is ReadingSource.Online -> gateway.onlinePages(source.chapter)
                     is ReadingSource.Offline -> gateway.offlinePages(source.chapter)
                 }.also { openedPages = it }
             }
             val warmNext = !refresh && source is ReadingSource.Online && display.preloadCount > 0 &&
                 index + 1 < source.pageCount && display.direction == ReaderDirection.Vertical &&
                 display.layout != ReaderLayout.Gallery
-            val image = try { pages.entryPage(index, width, if (warmNext) scope else null) }
+            val image = try {
+                if (refresh && source is ReadingSource.Online) {
+                    gateway.refreshPage(pages, source.chapter, index, width)
+                } else pages.entryPage(index, width, if (warmNext) scope else null)
+            }
             catch (canceled: CancellationException) { throw canceled }
             catch (error: Exception) { throw EntryImageFailure(error) }
             coroutineContext.ensureActive()
@@ -892,10 +931,23 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         } finally { if (readerJob === owner) readerJob = null }
     }
 
-    suspend fun refreshReader(entry: ReadingEntry, activeSource: ReadingSource, index: Int, width: Int, anchor: ReaderAnchor) {
+    suspend fun openLocal(entry: DownloadEntry, start: Int = 0): OfflineChapter = try {
+        offlineStore.open(entry, start)
+    } catch (unavailable: OfflineUnavailable) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                offlineStore.validateDamaged(entry.key)
+            } catch (e: SQLiteException) {
+                Log.w("JasmineReader", "Unable to validate remaining offline pages", e)
+            }
+        }
+        throw unavailable
+    }
+
+    suspend fun refreshReader(entry: ReadingEntry, activeSource: ReadingSource, index: Int, width: Int, anchor: ReaderAnchor, stillCurrent: () -> Boolean) {
         val source = when (val old = activeSource) {
             is ReadingSource.Online -> old.copy(chapter = gateway.chapter(old.album.id, old.chapterId))
-            is ReadingSource.Offline -> old.copy(chapter = withContext(Dispatchers.IO) { offlineStore.open(old.entry, index) })
+            is ReadingSource.Offline -> old.copy(chapter = withContext(Dispatchers.IO) { openLocal(old.entry, index) })
         }
         val target = when {
             activeSource is ReadingSource.Online && source is ReadingSource.Online -> {
@@ -906,16 +958,17 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             else -> index
         }.coerceIn(0, source.pageCount - 1)
         val next = prepareEntry(source, target, width, SystemClock.elapsedRealtime(), refresh = true)
-        next.anchor = anchor.copy(zoom = anchor.zoom?.refreshed(next.firstImage!!, target))
+        next.anchor = anchor
         try {
             coroutineContext.ensureActive()
-            if (readerEntry !== entry) { next.pages.release(); return }
+            if (readerEntry !== entry || !stillCurrent()) { next.pages.release(); return }
             readerEntry = next
         } catch (error: Throwable) { next.pages.release(); throw error }
     }
 
     suspend fun enterReader(
         offlineFallback: (suspend () -> ReadingSource.Online)? = null,
+        anchor: ReaderAnchor? = null,
         resolve: suspend () -> Pair<ReadingSource, Int>,
     ) {
         if (readerJob?.isActive == true || transition != null || viewportWidth <= 0) return
@@ -941,6 +994,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                     val online = offlineFallback?.invoke() ?: throw OfflineUnavailable()
                     prepareEntry(online, page, width, openedAt)
                 }
+                entry.anchor = anchor
                 transition = ReaderTransition.Entering
                 readerEntry = entry
                 if (withTimeoutOrNull(2500) { entry.firstFrame.await() } == null) error("Reader did not draw its first page")
@@ -971,6 +1025,19 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         }
     }
 
+    val hasViewport = viewportWidth > 0
+    LaunchedEffect(hasViewport) {
+        val saved = restored?.reader ?: return@LaunchedEffect
+        if (!hasViewport) return@LaunchedEffect
+        try {
+            enterReader(anchor = saved.anchor) { saved.source to saved.page }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            toast.show("恢复阅读失败，请重新打开章节", ToastTone.Failure)
+        }
+    }
+
     suspend fun fetchEntryChapter(work: Long, chapter: Long): Chapter = try {
         gateway.chapter(work, chapter)
     } catch (canceled: CancellationException) {
@@ -987,7 +1054,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
             val downloaded = try {
                 withContext(Dispatchers.IO) {
                     offlineStore.readyEntry(DownloadKey(account?.uid ?: 0L, saved.albumId, saved.chapterId))
-                        ?.let { ReadingSource.Offline(it, offlineStore.open(it, saved.page)) }
+                        ?.let { ReadingSource.Offline(it, openLocal(it, saved.page)) }
                 }
             } catch (_: OfflineUnavailable) {
                 toast.show("离线文件损坏，正在尝试在线阅读", ToastTone.Failure)
@@ -1024,7 +1091,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 enterReader {
                     val key = entry.key
                     val page = progress.forChapter(key.account, key.album, key.chapter) ?: 0
-                    ReadingSource.Offline(entry, withContext(Dispatchers.IO) { offlineStore.open(entry, page) }) to page
+                    ReadingSource.Offline(entry, withContext(Dispatchers.IO) { openLocal(entry, page) }) to page
                 }
             } catch (canceled: CancellationException) {
                 throw canceled
@@ -1038,7 +1105,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
         }
     }
 
-    fun openWork(id: Long, beforeOpen: () -> Unit = {}) = load {
+    suspend fun showWork(id: Long, beforeOpen: () -> Unit) {
         val item = gateway.album(id).let { loaded ->
             val listed = catalog.item(id)
             val saved = favorites.item(id)
@@ -1046,12 +1113,14 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                 updated = loaded.updated ?: listed?.updated ?: saved?.updated)
         }
         coroutineContext.ensureActive()
-        if (weeklyOpening && !catalog.weekly.isOpen) return@load
+        if (weeklyOpening && !catalog.weekly.isOpen) return
         beforeOpen()
         album = item
         try { progress.viewed(account?.uid, item) }
         catch (_: SQLiteException) { toast.show("浏览记录保存失败", ToastTone.Failure) }
     }
+
+    fun openWork(id: Long, beforeOpen: () -> Unit = {}) = load { showWork(id, beforeOpen) }
 
     suspend fun openChapter(work: Album, target: ChapterLink) {
         enterReader { ReadingSource.Online(work, target.id, fetchEntryChapter(work.id, target.id)) to 0 }
@@ -1073,7 +1142,19 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
     val selectedAlbum = album
     LaunchedEffect(gateway, selectedAlbum?.id) {
         val shown = selectedAlbum ?: return@LaunchedEffect
-        val latest = gateway.refreshedAlbum(shown.id) ?: return@LaunchedEffect
+        val latest = gateway.refreshedAlbum(shown.id) ?: run {
+            // A new Activity has a new gateway, so an old in-flight refresh cannot be awaited.
+            val fromRestore = restored?.album === shown || restored?.stack?.any { it === shown } == true
+            if (!fromRestore || account == null || (shown.favorite != null && shown.liked != null)) return@LaunchedEffect
+            try {
+                val cached = gateway.album(shown.id)
+                gateway.refreshedAlbum(shown.id) ?: cached
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@LaunchedEffect
+            }
+        }
         if (album === shown && shown.id !in favoriteRequests && shown.id !in likeRequests) {
             album = latest.copy(published = latest.published ?: shown.published, updated = latest.updated ?: shown.updated)
         }
@@ -1170,8 +1251,10 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             CatalogScreen(favorites, gateway, canOpen = !busy, bottomPadding = navigationHeight,
                                 openingAlbum = openingAlbum, onOpen = { id, beforeOpen ->
                                     if (!busy) {
-                                        openingAlbum = id
-                                        openWork(id, beforeOpen)
+                                        load {
+                                            openingAlbum = id
+                                            favorites.openFromList { showWork(id, beforeOpen) }
+                                        }
                                     }
                                 },
                                 onReauthenticate = onReauthenticateFavorites)
@@ -1304,9 +1387,12 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             cancelWeeklyOpen = { if (weeklyOpening) job?.cancel() },
                             onOpen = { id, beforeOpen ->
                                 if (!busy) {
-                                    weeklyOpening = catalog.weekly.isOpen
-                                    openingAlbum = id
-                                    openWork(id, beforeOpen)
+                                    val source = if (catalog.weekly.isOpen) catalog.weekly.catalog else catalog
+                                    if (source != null) load {
+                                        weeklyOpening = source !== catalog
+                                        openingAlbum = id
+                                        source.openFromList { showWork(id, beforeOpen) }
+                                    }
                                 }
                             })
                     }
@@ -1368,8 +1454,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                             val siblingRead = rememberLocalRead(emptyList<DownloadEntry>(), OfflineStore.changes,
                                 download.key.account, download.key.album) {
                                 withContext(Dispatchers.IO) {
-                                    offlineStore.list(download.key.account)
-                                        .filter { it.key.album == download.key.album && it.state == "ready" }
+                                    offlineStore.readyChapters(download.key.account, download.key.album)
                                 }
                             }
                             val siblings = siblingRead.value
@@ -1383,23 +1468,23 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                         else siblings.firstOrNull { it.nextId == part.id }?.key?.chapter
                                     chapters.firstOrNull { it.id == id }
                                 },
-                                loadPart = { link ->
+                                loadPart = { link, _ ->
                                     val target = siblings.first { it.key.chapter == link.id }
-                                    val localChapter = withContext(Dispatchers.IO) { offlineStore.open(target) }
+                                    val localChapter = withContext(Dispatchers.IO) { openLocal(target) }
                                     ReaderPart(ReadingSource.Offline(target, localChapter), gateway.offlinePages(localChapter))
                                 },
                                 progress = progress, accountId = account?.uid, albumId = download.key.album, offlineStore = offlineStore,
                                 onBookmark = { mark, width ->
                                     withReaderWait {
                                         val next = siblings.first { it.key.chapter == mark.chapter }
-                                        val loaded = withContext(Dispatchers.IO) { offlineStore.open(next, mark.page) }
+                                        val loaded = withContext(Dispatchers.IO) { openLocal(next, mark.page) }
                                         readerEntry = prepareEntry(ReadingSource.Offline(next,loaded),mark.page,width,SystemClock.elapsedRealtime())
 
                                     }
                                 }, openedAt = entry.openedAt, startPage = entry.page, display = display,
                                 onBack = ::back, onSettings = onDisplaySettings, settingsOpen = settingsOpen, interactive = interactive,
                                 firstImage = entry.firstImage, onFirstFrame = onFirstFrame,
-                                restoreAnchor = entry.anchor, onRefresh = { active, index, width, anchor -> refreshReader(entry, active, index, width, anchor) },
+                                restoreAnchor = entry.anchor, onRefresh = { active, index, width, anchor, current -> refreshReader(entry, active, index, width, anchor, current) },
                                 fullCatalog = album?.id == download.key.album,
                                 endCatalog = album?.takeIf { it.id == download.key.album }?.chapters,
                                 onEndReturn = ::back, returnLabel = if (album?.id == download.key.album) "返回详情" else "返回书架",
@@ -1408,7 +1493,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     withReaderWait {
                                         val next = siblings.first { it.key.chapter == target.id }
                                         val openedAt = SystemClock.elapsedRealtime()
-                                        val loaded = withContext(Dispatchers.IO) { offlineStore.open(next) }
+                                        val loaded = withContext(Dispatchers.IO) { openLocal(next) }
                                         readerEntry = prepareEntry(ReadingSource.Offline(next, loaded), 0, width, openedAt)
 
                                     }
@@ -1431,8 +1516,8 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     val i = chapterIndex[part.id] ?: -1
                                     if (i < 0) null else work.chapters.getOrNull(i + if (ahead) 1 else -1)
                                 },
-                                loadPart = { link ->
-                                    val loaded = manifests.get(link.id) ?: gateway.backgroundChapter(work.id, link.id).also {
+                                loadPart = { link, priority ->
+                                    val loaded = manifests.get(link.id) ?: gateway.backgroundChapter(work.id, link.id, priority).also {
                                         require(it.pageCount > 0)
                                         if (it.pageCount <= manifests.maxSize()) manifests.put(link.id, it)
                                     }
@@ -1458,7 +1543,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                 }, openedAt = entry.openedAt, startPage = entry.page, display = display,
                                 onBack = ::back, onSettings = onDisplaySettings, settingsOpen = settingsOpen, interactive = interactive,
                                 firstImage = entry.firstImage, onFirstFrame = onFirstFrame,
-                                restoreAnchor = entry.anchor, onRefresh = { active, index, width, anchor -> refreshReader(entry, active, index, width, anchor) },
+                                restoreAnchor = entry.anchor, onRefresh = { active, index, width, anchor, current -> refreshReader(entry, active, index, width, anchor, current) },
                                 endCatalog = work.chapters, onEndReturn = { if (album?.id != work.id) album = work; back() }, returnLabel = "返回详情", chapters = work.chapters, canSwitch = interactive,
                                 onChapter = { target, width ->
                                     withReaderWait {
@@ -1469,11 +1554,7 @@ private fun ReaderScreen(gateway: ReaderGateway, progress: ReadingProgress, offl
                                     }
                                 },
                             ) { id, page ->
-                                try {
-                                    progress.save(account?.uid, ReadingPosition(work.id, work.title, id, page))
-                                } catch (error: SQLiteException) {
-                                    Log.w("JasmineReader", "Unable to save reading progress", error)
-                                }
+                                progress.save(account?.uid, ReadingPosition(work.id, work.title, id, page))
                             }
                         }
                     }
@@ -1518,12 +1599,12 @@ private const val readerEntryLoadingFadeMillis = 120
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -> ChapterLink?, loadPart: suspend (ChapterLink) -> ReaderPart,
+private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -> ChapterLink?, loadPart: suspend (ChapterLink, ReadQueue.Priority) -> ReaderPart,
     progress: ReadingProgress, accountId: Long?, albumId: Long,
     onBookmark: suspend (PageBookmark,Int)->Unit, openedAt: Long, startPage: Int,
     display: DisplaySettings, onBack: () -> Unit, onSettings: () -> Unit,
     interactive: Boolean, settingsOpen: Boolean, firstImage: ReaderPage?, onFirstFrame: () -> Unit,
-    restoreAnchor: ReaderAnchor?, onRefresh: suspend (ReadingSource, Int, Int, ReaderAnchor) -> Unit,
+    restoreAnchor: ReaderAnchor?, onRefresh: suspend (ReadingSource, Int, Int, ReaderAnchor, () -> Boolean) -> Unit,
     offlineStore: OfflineStore? = null, fullCatalog: Boolean = true, endCatalog: List<ChapterLink>?, onEndReturn: () -> Unit, returnLabel: String, chapters: List<ChapterLink>, canSwitch: Boolean, onChapter: suspend (ChapterLink, Int) -> Unit,
     onPosition: suspend (Long, Int) -> Unit) {
     val window = remember(source) { ChapterWindow(ReaderPart(source.source, source.pages)) }
@@ -1574,13 +1655,16 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
             finally{bookmarkBusy=false}
         }
     }
-    var refreshing by remember(source) { mutableStateOf(false) }
+    var refreshJob by remember(source) { mutableStateOf<Job?>(null) }
+    val refreshing = refreshJob != null
     var pageFraction by remember(source) { mutableFloatStateOf(restoreAnchor?.fraction ?: 0f) }
     val firstFrame = remember(source) { AtomicBoolean(false) }
     val initialPage = remember(source) { startPage.coerceIn(0, pageCount - 1) }
     var visiblePage by remember(source) { mutableIntStateOf(initialPage) }
-    var zoom by remember(source, display.layout, display.direction) { mutableStateOf<ReaderZoom?>(restoreAnchor?.zoom) }
-    var showControls by remember { mutableStateOf(restoreAnchor != null) }
+    var zoom by remember(source, display.layout, display.direction) {
+        mutableStateOf(restoreAnchor?.zoom?.let { saved -> firstImage?.let { ReaderZoom.restore(saved, it, initialPage) } })
+    }
+    var showControls by remember { mutableStateOf(restoreAnchor?.controls == true) }
     var showChapters by remember(source) { mutableStateOf(false) }
     suspend fun readEnd(stopped: Boolean) {
         val eligible = stopped && interactive && !settingsOpen && lastDrawn && !showBookmarks && !showChapters && !part.markedAtEnd
@@ -1596,6 +1680,10 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
     var viewportOrigin by remember { mutableStateOf(Offset.Zero) }
     var stripZoom by remember(source, display.layout, display.direction) { mutableFloatStateOf(restoreAnchor?.stripScale ?: 1f) }
     var panX by remember(source, display.layout, display.direction) { mutableFloatStateOf(restoreAnchor?.pan ?: 0f) }
+    fun currentAnchor() = ReaderAnchor(pageFraction, stripZoom, panX, zoom?.snapshot(), showControls)
+    SideEffect {
+        source.snapshot = { ReaderSnapshot(window.current.data, visiblePage, currentAnchor()) }
+    }
     val knownSizes = part.sizes
     val preloadActive = interactive
     var hasDrawnPage by remember(source) { mutableStateOf(false) }
@@ -1617,7 +1705,8 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
     }
     BackHandler(enabled = interactive, onBack = ::readerBack)
     fun reportPosition(page: StripPage) {
-        if (!interactive || page.part !in window.parts) return
+        if (!interactive || zoom != null || page.part !in window.parts) return
+        if (window.current !== page.part || visiblePage != page.index) refreshJob?.cancel()
         window.current = page.part
         visiblePage = page.index
     }
@@ -1701,7 +1790,9 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     pending[target.id] = true
                     var loaded: ReaderPart? = null
                     try {
-                        val newPart = if (target.id == window.origin.id) window.origin else loadPart(target)
+                        val priority = if (edge === part && ahead == forward) ReadQueue.Priority.Adjacent
+                            else ReadQueue.Priority.Prefetch
+                        val newPart = if (target.id == window.origin.id) window.origin else loadPart(target, priority)
                         loaded = newPart
                         coroutineContext.ensureActive()
                         require(newPart.data.pageCount > 0)
@@ -1807,12 +1898,16 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
             panX = panX.coerceIn(-limit, limit)
         }
 
-        fun zoomPage(page: ReaderPage, index: Int, origin: Offset, scale: Float,
+        fun zoomPage(owner: ReaderPart, page: ReaderPage, index: Int, origin: Offset, scale: Float,
             anchor: Offset, pan: Offset, factor: Float) {
             if (viewport.width <= 0 || viewport.height <= 0) return
-            val active = zoom?.takeIf { it.index == index }
+            val active = zoom?.takeIf { window.current === owner && it.index == index }
                 ?: ReaderZoom(page, index, viewport, scale, origin - imageOrigin)
             zoom = active.takeIf { it.apply(anchor - imageOrigin, pan, factor) }
+            if (zoom != null) {
+                window.current = owner
+                visiblePage = index
+            }
         }
         val zoomable = display.layout == ReaderLayout.ZoomScroll
         val transformation = rememberTransformableState { zoomChange, pan, _ ->
@@ -1879,7 +1974,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                 onTap = { toggleControls(it - imageOrigin, viewport) },
                 onShowControls = { showControls = !showControls },
                 onZoom = { page, origin, scale, anchor, pan, factor ->
-                    zoomPage(page, index, origin, scale, anchor, pan, factor)
+                    zoomPage(owner, page, index, origin, scale, anchor, pan, factor)
                 },
                 onDraw = {
                     if (visible) cache.displayed(index)
@@ -1918,7 +2013,7 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     val pages = rememberPagerState(initialPage = pageAtEntry) { sequence.count }
                     LaunchedEffect(jump, sequence) { jump?.let { pages.scrollToPage(sequence.start(part) + it); jump = null } }
                     LaunchedEffect(showChapters, showBookmarks, zoom) { if (showChapters || showBookmarks || zoom != null) pages.stopScroll() }
-                    LaunchedEffect(pages, sequence, sampleWidth, extent, interactive) {
+                    LaunchedEffect(pages, sequence, sampleWidth, extent, interactive, zoom != null) {
                         snapshotFlow {
                             val index = pages.currentPage
                             val info = pages.layoutInfo.visiblePagesInfo.firstOrNull { it.index == index }
@@ -1986,10 +2081,10 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     LaunchedEffect(jump, sequence) { jump?.let { position.scrollToItem(sequence.start(part) + it); jump = null } }
                     LaunchedEffect(showChapters, showBookmarks, zoom) { if (showChapters || showBookmarks || zoom != null) position.stopScroll() }
                     val divider = with(density) { 28.dp.roundToPx() }
-                    LaunchedEffect(position, sequence, part, interactive, lastDrawn, settingsOpen, showBookmarks, showChapters, divider) {
+                    LaunchedEffect(position, part, interactive, lastDrawn, settingsOpen, showBookmarks, showChapters, divider) {
                         snapshotFlow {
                             val layout = position.layoutInfo
-                            val gap = if (vertical && part !== sequence.parts.last()) divider else 0
+                            val gap = if (vertical && part !== latestSequence.parts.last()) divider else 0
                             !position.isScrollInProgress && layout.visibleItemsInfo.any {
                                 val bottom = it.offset + it.size - gap
                                 it.key == StripPage(part, pageCount - 1).key &&
@@ -1997,7 +2092,8 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                             }
                         }.collectLatest { readEnd(it) }
                     }
-                    LaunchedEffect(position, sequence, interactive, divider) {
+                    LaunchedEffect(position, sequence, interactive, divider, zoom != null) {
+                        if (zoom != null) return@LaunchedEffect
                         snapshotFlow {
                             val layout = position.layoutInfo
                             val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
@@ -2146,12 +2242,17 @@ private fun ChapterPages(source: ReadingEntry, adjacent: (ReaderPart, Boolean) -
                     verticalAlignment = Alignment.CenterVertically) {
                     IconButton(enabled = interactive && !refreshing, onClick = {
                         if (!refreshing) {
-                            refreshing = true
-                            bookmarkScope.launch {
-                                try { onRefresh(part.data, visiblePage, sampleWidth, ReaderAnchor(pageFraction, stripZoom, panX, zoom)) }
+                            refreshJob = bookmarkScope.launch {
+                                val target = visiblePage
+                                val anchor = currentAnchor()
+                                try {
+                                    onRefresh(part.data, target, sampleWidth, anchor) {
+                                        window.current === part && visiblePage == target && currentAnchor() == anchor
+                                    }
+                                }
                                 catch (e: CancellationException) { throw e }
                                 catch (_: Exception) { bookmarkToast.show("刷新失败，已保留原画面", ToastTone.Failure) }
-                                finally { refreshing = false }
+                                finally { refreshJob = null }
                             }
                         }
                     }) {

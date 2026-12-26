@@ -42,12 +42,60 @@ class AuditRegressionTest {
     }
 
     @Test
+    fun verifiedSessionRetriesPersonalDetailsOnce() = runBlocking {
+        val calls = mutableListOf<Boolean>()
+        val response = readPublicAlbum(true, { true }) { authenticated ->
+            calls.add(authenticated)
+            if (calls.size == 1) throw ApiFailure("http", 401)
+            JSONObject().put("favorite", true)
+        }
+        assertEquals(listOf(true, true), calls)
+        assertTrue(response.getBoolean("favorite"))
+        calls.clear()
+        readPublicAlbum(true, { true }) { authenticated ->
+            calls.add(authenticated)
+            if (authenticated) throw ApiFailure("http", 401)
+            JSONObject()
+        }
+        assertEquals(listOf(true, true, false), calls)
+    }
+
+    @Test
+    fun adjacentChaptersPassQueuedDownloadsAndSkipCancelledWaiters() = runBlocking {
+        val order = mutableListOf<ReadQueue.Priority>()
+        val release = CompletableDeferred<Unit>()
+        val active = launch(start = CoroutineStart.UNDISPATCHED) {
+            ReadQueue.backgroundChapter { release.await() }
+        }
+        fun enqueue(priority: ReadQueue.Priority) = launch(start = CoroutineStart.UNDISPATCHED) {
+            ReadQueue.backgroundChapter(priority) { order.add(priority) }
+        }
+        val queued = ReadQueue.Priority.entries.reversed().map { enqueue(it) }
+        enqueue(ReadQueue.Priority.Adjacent).cancelAndJoin()
+        release.complete(Unit)
+        withTimeout(2000) {
+            active.join()
+            queued.forEach { it.join() }
+        }
+        assertEquals(ReadQueue.Priority.entries.toList(), order)
+    }
+
+    @Test
+    fun weeklyOptionsRejectBrokenPayloads() {
+        assertThrows(IllegalArgumentException::class.java) { weeklyOptions(JSONObject()) }
+        val valid = JSONObject("""{"categories":[{"id":"1","time":"Week"}],"type":[{"id":"a","title":"Topic"}]}""")
+        assertEquals(listOf("1" to "Week"), weeklyOptions(valid).first)
+        valid.getJSONArray("type").getJSONObject(0).put("id", "")
+        assertThrows(IllegalArgumentException::class.java) { weeklyOptions(valid) }
+    }
+
+    @Test
     fun rejectedSessionFallsBackToAnonymousDetails() {
         val calls = mutableListOf<Boolean>()
         val request = JSONObject().put("method", "album").put("id", 42)
         var rejection: Long? = null
         val result = runBlocking {
-            readPublicAlbum(true, { rejection = it.code }) { authenticated ->
+            readPublicAlbum(true, { rejection = it.code; false }) { authenticated ->
                 val payload = requestPayload(request, if (authenticated) JSONObject().put("uid", 7) else null)
                 calls.add(JSONObject(payload).has("session"))
                 if (authenticated) throw ApiFailure("http", 401)

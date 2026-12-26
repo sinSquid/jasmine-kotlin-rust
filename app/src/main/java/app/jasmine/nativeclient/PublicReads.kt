@@ -11,8 +11,8 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 
 internal object ApiRoutes {
     private class State {
@@ -57,9 +57,38 @@ internal object ApiRoutes {
 
 internal object ReadQueue {
     // A prefetch or a download must never occupy both public API workers.
-    private val backgroundChapters = Semaphore(1)
-    suspend fun <T> backgroundChapter(action: suspend () -> T): T =
-        backgroundChapters.withPermit { action() }
+    enum class Priority { Adjacent, Prefetch, Download }
+
+    private class Ticket(val priority: Priority) {
+        val turn = CompletableDeferred<Unit>()
+    }
+    private val waiting = mutableListOf<Ticket>()
+    private var occupied = false
+
+    suspend fun <T> backgroundChapter(priority: Priority = Priority.Download, action: suspend () -> T): T {
+        val ticket = Ticket(priority)
+        val queued = synchronized(waiting) {
+            if (occupied) waiting.add(ticket) else {
+                occupied = true
+                false
+            }
+        }
+        try {
+            if (queued) ticket.turn.await()
+            currentCoroutineContext().ensureActive()
+            return action()
+        } finally {
+            val next = synchronized(waiting) {
+                // A cancelled waiter does not own the slot. Once selected, it must pass it on.
+                if (waiting.remove(ticket)) null else {
+                    val selected = waiting.minByOrNull { it.priority }
+                    if (selected == null) occupied = false else waiting.remove(selected)
+                    selected
+                }
+            }
+            next?.turn?.complete(Unit)
+        }
+    }
 
     private val sequence = AtomicLong()
     private class Task(val rank: Int, val work: Runnable) : Runnable, Comparable<Task> {
@@ -74,50 +103,79 @@ internal object ReadQueue {
 }
 
 internal class PublicCache(private val root: File) {
-    private val versions = mutableMapOf<File, Long>()
-    private val invalidFiles = mutableSetOf<File>()
+    private val versions = ConcurrentHashMap<File, Long>()
+    private val invalidFiles = ConcurrentHashMap.newKeySet<File>()
+    private val locks = Array(32) { Any() }
+    private val trimming = ReentrantLock()
 
-    @Synchronized fun version(file: File): Long = versions[file] ?: 0L
+    private fun lock(file: File) = locks[file.hashCode() and (locks.size - 1)]
 
-    @Synchronized fun invalidate(file: File) {
+    fun version(file: File): Long = versions[file] ?: 0L
+
+    fun invalidate(file: File) = synchronized(lock(file)) {
         versions[file] = version(file) + 1
         AtomicFile(file).delete()
         if (file.exists()) invalidFiles.add(file)
     }
 
-    @Synchronized fun readVersioned(file: File, version: Long): JSONObject? =
+    fun readVersioned(file: File, version: Long): JSONObject? = synchronized(lock(file)) {
         if (version(file) == version && file !in invalidFiles) read(file) else null
-
-    @Synchronized fun writeVersioned(file: File, version: Long, value: JSONObject): Boolean {
-        if (version(file) != version) return false
-        write(file, value)
-        invalidFiles.remove(file)
-        return true
     }
+
+    fun writeVersioned(file: File, version: Long, value: JSONObject): Boolean =
+        store(file, value, version)
 
     fun file(key: String): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
         return root.resolve(android.util.Base64.encodeToString(digest, 11))
     }
 
-    @Synchronized fun read(file: File): JSONObject? = runCatching {
-        if (!file.exists()) null else JSONObject(String(AtomicFile(file).readFully(), Charsets.UTF_8))
+    fun read(file: File): JSONObject? = runCatching {
+        val bytes = synchronized(lock(file)) {
+            if (!file.exists()) return null
+            AtomicFile(file).readFully()
+        }
+        JSONObject(String(bytes, Charsets.UTF_8))
     }.getOrNull()
 
-    @Synchronized fun write(file: File, value: JSONObject) {
+    fun write(file: File, value: JSONObject) {
+        store(file, value, null)
+    }
+
+    private fun store(file: File, value: JSONObject, expected: Long?): Boolean {
         val copy = JSONObject(value.toString())
         copy.remove("favorite")
         copy.remove("liked")
-        val target = AtomicFile(file)
-        val stream = target.startWrite()
-        try {
-            stream.write(copy.toString().toByteArray())
-            target.finishWrite(stream)
-        } catch (e: Exception) {
-            target.failWrite(stream)
-            throw e
+        val bytes = copy.toString().toByteArray()
+        synchronized(lock(file)) {
+            if (expected != null && version(file) != expected) return false
+            val target = AtomicFile(file)
+            val stream = target.startWrite()
+            try {
+                stream.write(bytes)
+                target.finishWrite(stream)
+                invalidFiles.remove(file)
+            } catch (e: Exception) {
+                target.failWrite(stream)
+                throw e
+            }
         }
-        val files = root.listFiles() ?: return
-        if (files.size > 256) files.sortedBy { it.lastModified() }.take(files.size - 224).forEach { it.delete() }
+        trim()
+        return true
+    }
+
+    private fun trim() {
+        if (!trimming.tryLock()) return
+        try {
+            // AtomicFile may have .new or .bak siblings while another stripe writes.
+            val files = root.listFiles()?.filterNot { '.' in it.name } ?: return
+            if (files.size <= 256) return
+            val oldest = files.map { it to it.lastModified() }.sortedBy { it.second }.take(files.size - 224)
+            for ((file, modified) in oldest) synchronized(lock(file)) {
+                if (file.lastModified() == modified) AtomicFile(file).delete()
+            }
+        } finally {
+            trimming.unlock()
+        }
     }
 }

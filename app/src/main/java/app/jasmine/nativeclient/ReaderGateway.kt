@@ -70,7 +70,7 @@ internal fun requestPayload(request: JSONObject, session: JSONObject?): String {
 
 internal suspend fun readPublicAlbum(
     withSession: Boolean,
-    onRejected: suspend (ApiFailure) -> Unit,
+    onRejected: suspend (ApiFailure) -> Boolean,
     read: suspend (Boolean) -> JSONObject,
 ): JSONObject {
     if (withSession) {
@@ -78,7 +78,13 @@ internal suspend fun readPublicAlbum(
             return read(true)
         } catch (failure: ApiFailure) {
             if (!failure.loginRejected) throw failure
-            onRejected(failure)
+            if (onRejected(failure)) {
+                try {
+                    return read(true)
+                } catch (retry: ApiFailure) {
+                    if (!retry.loginRejected) throw retry
+                }
+            }
         }
     }
     return read(false).apply {
@@ -430,12 +436,26 @@ internal class ReaderGateway(
 
     private fun albumRequest(id: Long) = JSONObject().put("method", "album").put("id", id)
     suspend fun album(id: Long): Album = measuredApi("album", albumRequest(id)) { parseAlbum(id, it) }
-    suspend fun refreshedAlbum(id: Long): Album? = refreshed.remove(albumRequest(id).toString())?.await()?.let { parseAlbum(id, it) }
+    suspend fun refreshedAlbum(id: Long): Album? {
+        val key = albumRequest(id).toString()
+        val task = refreshed[key] ?: return null
+        // Navigating into a recommendation may cancel this waiter. Keep the result for back.
+        val data = task.await()
+        val album = data?.let { parseAlbum(id, it) }
+        refreshed.remove(key, task)
+        return album
+    }
 
     suspend fun refreshedList(filter: CatalogQuery, page: Int): CatalogPage? {
         val key = JSONObject().put("method", "catalog").put("filter", filter.payload())
             .put("page", page).put("order", filter.order).toString()
-        return refreshed[key]?.await()?.let(::parseCatalogPage)
+        val refresh = refreshed[key] ?: return null
+        return try {
+            refresh.await()?.let(::parseCatalogPage)
+        } catch (e: CancellationException) {
+            if (filter is CatalogQuery.Browse && refreshed.remove(key, refresh)) refresh.cancel()
+            throw e
+        }
     }
 
     private fun parseAlbum(id: Long, data: JSONObject): Album {
@@ -537,26 +557,25 @@ internal class ReaderGateway(
         return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
-    suspend fun backgroundChapter(album: Long, chapter: Long): Chapter =
-        ReadQueue.backgroundChapter { chapter(album, chapter) }
+    suspend fun backgroundChapter(album: Long, chapter: Long,
+        priority: ReadQueue.Priority = ReadQueue.Priority.Download): Chapter =
+        ReadQueue.backgroundChapter(priority) { chapter(album, chapter) }
 
     suspend fun chapter(album: Long, chapter: Long): Chapter = measuredApi(
         "chapter", JSONObject().put("method", "chapter").put("album", album).put("chapter", chapter),
     ) { data -> Chapter(data.getString("title"), data.getJSONArray("pages").length(), data) }
 
-    fun onlinePages(chapter: Chapter, refreshIndex: Int? = null): ChapterPageCache {
+    fun onlinePages(chapter: Chapter): ChapterPageCache {
         val guard = Any()
         val root = cache.read(session?.uid) { it }
         cache.protect(guard, root.resolve(chapter.payload.getLong("album_id").toString() + "/" + chapter.payload.getLong("chapter_id")))
-        val fresh = root.resolve(".refreshes/" + java.util.UUID.randomUUID())
-        if (refreshIndex != null) cache.protect(fresh, fresh)
         val sizes = androidx.compose.runtime.mutableStateMapOf<Int, IntSize>()
         val main = android.os.Handler(android.os.Looper.getMainLooper())
         return ChapterPageCache(cache, sizes = sizes,
-        onRelease = { cache.unprotect(guard); if (refreshIndex != null) cache.unprotect(fresh) },
+        onRelease = { cache.unprotect(guard) },
         locate = { index ->
             cache.read(session?.uid) { directory ->
-                fetch(chapter, index, if (index == refreshIndex) fresh else directory, transient = true) { w, h ->
+                fetch(chapter, index, directory, transient = true) { w, h ->
                     main.post { sizes[index] = IntSize(w, h) }
                 }
             }
@@ -575,6 +594,30 @@ internal class ReaderGateway(
         } },
         )
     }
+
+    // Only promote a fully decoded replacement. A staging directory under the same
+    // cache root keeps the rename on one filesystem and leaves the old file readable.
+    suspend fun refreshPage(pages: ChapterPageCache, chapter: Chapter, index: Int, width: Int): ReaderPage =
+        withContext(Dispatchers.IO) {
+            val root = cache.read(session?.uid) { it }
+            val stage = root.resolve(".refreshes/" + java.util.UUID.randomUUID())
+            cache.protect(stage, stage)
+            try {
+                pages.refreshedPage(index, width, download = {
+                    fetch(chapter, index, stage, transient = true)
+                }, promote = { file ->
+                    check(file.isWithin(stage))
+                    val destination = root.resolve(file.relativeTo(stage))
+                    val parent = requireNotNull(destination.parentFile)
+                    if (!parent.isDirectory) parent.mkdirs()
+                    if (!file.renameTo(destination)) throw IOException("Cannot replace cached page")
+                    destination
+                })
+            } finally {
+                stage.deleteRecursively()
+                cache.unprotect(stage)
+            }
+        }
 
     fun offlinePages(chapter: OfflineChapter) = ChapterPageCache(cache, chapter.files::get, { chapter.files[it].file }, ::decodePage)
 
@@ -688,7 +731,9 @@ internal class ReaderGateway(
                 try { validateCommentList(it); true }
                 catch (_: org.json.JSONException) { false }
             }
-            ttl > 0 -> cache.publicCache.read(file)
+            ttl > 0 -> cache.publicCache.read(file)?.takeIf {
+                endpoint != "weekly_options" || runCatching { weeklyOptions(it) }.isSuccess
+            }
             else -> null
         }
         suspend fun fetch(rank: Int): JSONObject {
@@ -711,6 +756,7 @@ internal class ReaderGateway(
                 }
                 currentCoroutineContext().ensureActive()
                 if (comments) validateCommentList(data)
+                if (endpoint == "weekly_options") weeklyOptions(data)
                 if (ttl > 0) try {
                     if (version == null) cache.publicCache.write(file, data)
                     else cache.publicCache.writeVersioned(file, version, data)
@@ -786,14 +832,31 @@ internal class ReaderGateway(
             val personal = host == apiOrigin && preferSession
             try {
                 val snapshot = if (personal) session?.let { SessionVault.begin(it) } else null
-                val result = if (endpoint == "album") readPublicAlbum(snapshot != null, { error ->
-                    if (snapshot != null) SessionVault.report(snapshot, LoginStatus.Expired)
-                    currentCoroutineContext().ensureActive()
-                    val remaining = deadline - SystemClock.elapsedRealtime()
-                    if (remaining <= 0) throw error
-                    call.put("budget_ms", minOf(6000L, remaining))
-                }) { authenticated -> perform(call, snapshot.takeIf { authenticated }, timing) }
-                else perform(call, snapshot, timing)
+                val result = if (endpoint == "album") {
+                    var current = snapshot
+                    suspend fun updateBudget() {
+                        currentCoroutineContext().ensureActive()
+                        val remaining = deadline - SystemClock.elapsedRealtime()
+                        if (remaining <= 0) throw ApiFailure("timeout", null)
+                        call.put("budget_ms", minOf(6000L, remaining))
+                    }
+                    readPublicAlbum(snapshot != null, {
+                        // Only an independent session check can mark a login expired.
+                        val refused = requireNotNull(snapshot)
+                        updateBudget()
+                        try {
+                            if (SessionVault.isCurrent(refused)) verifySession(call, refused, null)
+                            current = SessionVault.begin(refused.owner)
+                            !SessionVault.isExpired(refused.owner)
+                        } catch (failure: ApiFailure) {
+                            if (failure.kind == "superseded" || failure.rateLimited) throw failure
+                            false
+                        }
+                    }) { authenticated ->
+                        updateBudget()
+                        perform(call, current.takeIf { authenticated }, timing)
+                    }
+                } else perform(call, snapshot, timing)
                 if (snapshot != null && !SessionVault.isCurrentOwner(snapshot.owner)) throw ApiFailure("superseded", null)
                 val elapsed = SystemClock.elapsedRealtime() - started
                 ApiRoutes.record(host, endpoint, true, elapsed)

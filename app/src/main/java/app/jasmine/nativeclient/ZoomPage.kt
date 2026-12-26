@@ -44,6 +44,10 @@ private data class Tile(val source: IntRect, val image: ImageBitmap)
 
 private data class ImageTransform(val scale: Float, val topLeft: Offset)
 
+internal data class ZoomSnapshot(
+    val viewport: IntSize, val originalSize: IntSize, val base: Float, val scale: Float, val origin: Offset,
+)
+
 internal class ReaderZoom(
     val page: ReaderPage,
     val index: Int,
@@ -68,12 +72,16 @@ internal class ReaderZoom(
         }
     }
 
-    fun refreshed(next: ReaderPage, nextIndex: Int): ReaderZoom {
-        val ratio = minOf(page.width.toFloat() / next.width, page.height.toFloat() / next.height)
-        val replacement = ReaderZoom(next, nextIndex, viewport, initialScale * ratio, topLeft)
-        replacement.transform = ImageTransform(scale * ratio, topLeft)
-        replacement.apply(Offset(viewport.width / 2f, viewport.height / 2f), Offset.Zero, 1f)
-        return replacement
+    fun snapshot() = ZoomSnapshot(viewport, IntSize(page.width, page.height), initialScale, scale, topLeft)
+
+    companion object {
+        fun restore(saved: ZoomSnapshot, page: ReaderPage, index: Int): ReaderZoom {
+            val ratio = minOf(saved.originalSize.width.toFloat() / page.width, saved.originalSize.height.toFloat() / page.height)
+            return ReaderZoom(page, index, saved.viewport, saved.base * ratio, saved.origin).also {
+                it.transform = ImageTransform(saved.scale * ratio, saved.origin)
+                it.apply(Offset.Zero, Offset.Zero, 1f)
+            }
+        }
     }
 
     fun apply(anchor: Offset, pan: Offset, factor: Float): Boolean {

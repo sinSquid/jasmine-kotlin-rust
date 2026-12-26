@@ -76,6 +76,7 @@ import org.json.JSONObject
 import java.net.URI
 
 private data class CommentLine(val id: Long?, val user: String, val username: String, val avatar: String, val text: String, val depth: Int, val spoiler: Boolean)
+private class CommentPage(val fingerprint: ByteArray, val rows: List<CommentLine>)
 private const val websiteVerificationMessage = "网页线路要求浏览器验证。请使用可直接登录的官方网页线路。"
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -87,8 +88,8 @@ internal fun Discussion(
     listState: androidx.compose.foundation.lazy.LazyListState, tabsIndex: Int, overview: LazyListScope.() -> Unit,
 ) {
 
-    val pageRows = remember(gateway, album) { androidx.compose.runtime.mutableStateMapOf<Int, List<CommentLine>>() }
-    val rows = pageRows[page].orEmpty()
+    val pageRows = remember(gateway, album) { androidx.compose.runtime.mutableStateMapOf<Int, CommentPage>() }
+    val rows = pageRows[page]?.rows.orEmpty()
     var attempt by remember(album) { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
@@ -137,13 +138,20 @@ internal fun Discussion(
         try {
             val version = gateway.commentVersion(album, page)
             suspend fun display(data: JSONObject) {
-                val (number, parsed) = withContext(Dispatchers.Default) {
-                    val list = data.getJSONArray("list")
-                    list.length() to buildList {
-                        for (index in 0 until list.length()) addComments(list.getJSONObject(index), this, 0)
-                    }
+                val previous = pageRows[page]
+                val list = data.getJSONArray("list")
+                val number = list.length()
+                val parsed = withContext(Dispatchers.Default) {
+                    val fingerprint = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(list.toString().toByteArray())
+                    if (previous != null && previous.fingerprint.contentEquals(fingerprint)) previous
+                    else CommentPage(fingerprint, buildList {
+                        for (index in 0 until number) addComments(list.getJSONObject(index), this, 0)
+                    })
                 }
                 if (gateway.commentVersion(album, page) != version) return
+                // Keep the current page and its two neighbors for backtracking and retries.
+                pageRows.keys.filter { kotlin.math.abs(it - page) > 1 }.forEach { pageRows.remove(it) }
                 pageRows[page] = parsed
                 val total = data.optString("total").toIntOrNull()?.takeIf { it >= 0 }
                 val observedPageSize = if (page == 1 && number > 0) number else pageSize
